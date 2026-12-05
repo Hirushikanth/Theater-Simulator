@@ -216,6 +216,19 @@ export class TheaterScene {
     }
   }
 
+  /**
+   * Clear the live stage without touching the loaded metadata. Stop is not a
+   * new load: the parser keeps its data, but no objects or glows should remain.
+   */
+  resetVisuals() {
+    this.updateObjects([])
+    this.speakerGains = new Map()
+    this.speakerLevels = new Map()
+    if (this.speakers) {
+      this.speakers.resetGains()
+    }
+  }
+
   animate() {
     this.animationFrame = requestAnimationFrame(() => this.animate())
     

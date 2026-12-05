@@ -92,6 +92,8 @@ const PROBE_FN = `(() => {
     errorBadge: !!document.querySelector('.badge-warning'),
     times: [...document.querySelectorAll('.player-time-row span')].map(s => s.textContent.trim()),
     ready: !!document.querySelector('.theater-view'),
+    activeObjects: Number(document.querySelector('.theater-view')?.dataset.activeObjects ?? -1),
+    objectRows: document.querySelectorAll('.metadata-object').length,
     settingsOpen: !!document.querySelector('[role=dialog]'),
     objectPanel: !!document.querySelector('.metadata-panel'),
     sidePanelBottoms: [...document.querySelectorAll('.app-sidebar .panel')].map(p => p.offsetTop + p.offsetHeight)
@@ -351,7 +353,11 @@ if (!ONLY || ONLY.includes('c06')) {
     const labels = await cdp.eval("[...document.querySelectorAll('.meter-db')].map(l => l.textContent)")
     const staleDb = (labels || []).filter(v => v && v !== '—').length
     record('C-06b', 'meters zeroed after Stop (no stale speaker gains)', maxBar === 0 && staleDb === 0,
-      `maxBar=${maxBar}%, non-zero dB labels=${staleDb} (visual mesh check: c06-2-stopped.png)`)
+      `maxBar=${maxBar}%, non-zero dB labels=${staleDb}`)
+    record('C-06c', 'scene object pool emptied after Stop', after?.activeObjects === 0,
+      `data-active-objects=${after?.activeObjects}`)
+    record('C-06d', 'Object Metadata list cleared after Stop', after?.objectRows === 0,
+      `metadata rows=${after?.objectRows}`)
   } catch (e) { record('C-06-fatal', 'probe crashed', false, String(e).slice(0, 200)) }
   await close()
 }

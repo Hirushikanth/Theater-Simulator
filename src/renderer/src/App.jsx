@@ -844,7 +844,10 @@ export default function App() {
     setIsPlaying(false)
     setCurrentTime(0)
     vuMeterEngine.stop()
+    lastObjectsRef.current = []
+    setObjects([])
     setSpeakerGains(new Map())
+    theaterViewRef.current?.resetVisuals()
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current)
       rafRef.current = null

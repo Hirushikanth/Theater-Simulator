@@ -29,6 +29,10 @@ const TheaterView = forwardRef(function TheaterView (
     updateSpeakerGains (gains) {
       if (!sceneRef.current) return
       sceneRef.current.updateSpeakerGains(gains)
+    },
+    resetVisuals () {
+      if (!sceneRef.current) return
+      sceneRef.current.resetVisuals()
     }
   }), [])
 
@@ -84,7 +88,7 @@ const TheaterView = forwardRef(function TheaterView (
   const activeCount = objects.length
 
   return (
-    <div className="theater-view">
+    <div className="theater-view" data-active-objects={objects.length}>
       <div ref={containerRef} className="theater-canvas" />
 
       {/* HUD Overlay */}
