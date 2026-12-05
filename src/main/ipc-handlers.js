@@ -4,25 +4,14 @@ import { analyzeFile, decodeAudio, extractBitstream, extractTrueHDStream, readAX
 import { analyzeTrueHD, decodeTrueHD } from './truehd-bridge'
 import { extractWavChannels } from './wav-extract'
 import { extractCafAudio } from './caf-extract'
+import { OPEN_DIALOG_FILTERS } from './supported-formats'
 
 export function setupIpcHandlers() {
   // Open file dialog
   ipcMain.handle('dialog:openFile', async () => {
     const result = await dialog.showOpenDialog({
       title: 'Open Audio File',
-      filters: [
-        {
-          name: 'Dolby Atmos Audio',
-          extensions: [
-            'mkv', 'mka', 'webm', 'weba',
-            'mp4', 'mov', 'qt', 'm4a', 'm4v', 'm4b',
-            'ac3', 'eac3', 'ec3', 'thd', 'truehd',
-            'wav', 'laf', 'atmos',
-            'ogg', 'oga', 'opus', 'flac', 'mp3', 'aac'
-          ]
-        },
-        { name: 'All Files', extensions: ['*'] }
-      ],
+      filters: OPEN_DIALOG_FILTERS,
       properties: ['openFile']
     })
 

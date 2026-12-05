@@ -211,6 +211,16 @@ export class VBAPRenderer {
       gains.set(subwoofer.id, subGain)
     }
 
+    // The sub send is added after the mains were normalized, so renormalize
+    // the complete set. Bass management then stays a routing decision instead
+    // of adding energy: sum(gain²) remains 1 at every position.
+    let totalPower = 0
+    for (const gain of gains.values()) totalPower += gain * gain
+    if (totalPower > 1e-12) {
+      const scale = 1 / Math.sqrt(totalPower)
+      for (const [id, gain] of gains) gains.set(id, gain * scale)
+    }
+
     return gains
   }
 

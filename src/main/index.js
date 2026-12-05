@@ -1,9 +1,13 @@
-import { app, BrowserWindow, protocol, net } from 'electron'
-import { join } from 'path'
-import { existsSync } from 'fs'
-import { pathToFileURL } from 'url'
+import { app, BrowserWindow, protocol } from 'electron'
+import { createReadStream, existsSync } from 'fs'
+import { stat } from 'fs/promises'
+import { Readable } from 'stream'
+import { join, extname } from 'path'
+import { tmpdir } from 'os'
 import { setupIpcHandlers } from './ipc-handlers'
 import { cleanupAllTempDirs } from './ffmpeg-bridge'
+import { OPENABLE_EXTENSIONS } from './supported-formats'
+import { parseByteRange } from './byte-range'
 
 // Must be registered before app is ready
 protocol.registerSchemesAsPrivileged([
@@ -22,14 +26,10 @@ protocol.registerSchemesAsPrivileged([
 
 let mainWindow = null
 
-// Extensions the app can open (mirrors the Open dialog filter + raw TrueHD).
-const OPENABLE_EXTS = [
-  'mkv', 'mka', 'webm', 'weba',
-  'mp4', 'mov', 'qt', 'm4a', 'm4v', 'm4b',
-  'ac3', 'eac3', 'ec3', 'thd', 'truehd', 'mlp',
-  'wav', 'laf', 'atmos',
-  'ogg', 'oga', 'opus', 'flac', 'mp3', 'aac'
-]
+// Extensions accepted for OS-open / CLI arguments. The Open dialog uses the
+// same shared list, and drag & drop bypasses it entirely (ffprobe decides from
+// content). See supported-formats.js.
+const OPENABLE_EXTS = OPENABLE_EXTENSIONS
 
 let pendingOpenPath = null
 
@@ -89,32 +89,106 @@ function createWindow() {
   }
 }
 
+// Only files this app produced may be streamed to the renderer. Everything
+// played goes through a temp decode/extract directory, so there is no reason
+// to expose arbitrary absolute paths (the old handler happily served
+// /etc/passwd).
+const TEMP_STREAM_PREFIXES = [
+  join(tmpdir(), 'atmos-viz-'),
+  join(tmpdir(), 'truehd-decode-')
+]
+
+function isAllowedStreamPath(filePath) {
+  return TEMP_STREAM_PREFIXES.some((prefix) => filePath.startsWith(prefix))
+}
+
+const CONTENT_TYPES = {
+  '.wav': 'audio/wav',
+  '.w64': 'audio/wav',
+  '.rf64': 'audio/wav',
+  '.bw64': 'audio/wav',
+  '.caf': 'audio/x-caf',
+  '.aif': 'audio/aiff',
+  '.aiff': 'audio/aiff',
+  '.mp3': 'audio/mpeg',
+  '.flac': 'audio/flac',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.opus': 'audio/ogg',
+  '.ac3': 'audio/ac3',
+  '.eac3': 'audio/eac3',
+  '.ec3': 'audio/eac3',
+  '.thd': 'audio/truehd',
+  '.truehd': 'audio/truehd',
+  '.mlp': 'audio/mlp'
+}
+
+function contentTypeFor(filePath) {
+  return CONTENT_TYPES[extname(filePath).toLowerCase()] || 'application/octet-stream'
+}
+
+function streamFile (filePath, options) {
+  if (options.method === 'HEAD') return null
+  return Readable.toWeb(createReadStream(filePath, options.range))
+}
+
 app.whenReady().then(async () => {
-  // Updated protocol handler using URL searchParams
   protocol.handle('atmos', async (request) => {
     try {
       const url = new URL(request.url)
       let filePath = url.searchParams.get('path')
-      
+
       if (!filePath) return new Response('No path provided', { status: 400 })
 
       // Handle Windows pathing issues (removing leading slash from /C:/...)
       if (process.platform === 'win32' && filePath.startsWith('/')) {
         filePath = filePath.slice(1)
       }
-      
-      // Stream the file chunk by chunk to the renderer using net.fetch.
-      // The media element requests this cross-origin custom scheme through
-      // CORS; without the ACAO header Chromium feeds silence into the
-      // MediaElementSource, which would leave every channel meter at zero.
-      const fileResponse = await net.fetch(pathToFileURL(filePath).toString())
-      const headers = new Headers(fileResponse.headers)
-      headers.set('Access-Control-Allow-Origin', '*')
 
-      return new Response(fileResponse.body, {
-        status: fileResponse.status,
-        statusText: fileResponse.statusText,
-        headers
+      if (!isAllowedStreamPath(filePath)) {
+        return new Response('Forbidden', { status: 403 })
+      }
+
+      const info = await stat(filePath).catch(() => null)
+      if (!info || !info.isFile()) {
+        return new Response('Not found', { status: 404 })
+      }
+
+      const size = info.size
+      const headers = {
+        'Accept-Ranges': 'bytes',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
+        'Cache-Control': 'no-store',
+        'Content-Type': contentTypeFor(filePath)
+      }
+
+      // Byte-range support is what lets the <audio> element know the real
+      // duration and seek without downloading the whole decoded file first.
+      const range = parseByteRange(request.headers.get('Range'), size)
+      if (!range) {
+        if (request.headers.get('Range')) {
+          return new Response(null, {
+            status: 416,
+            headers: { ...headers, 'Content-Range': `bytes */${size}` }
+          })
+        }
+        return new Response(streamFile(filePath, { method: request.method }), {
+          status: 200,
+          headers: { ...headers, 'Content-Length': String(size) }
+        })
+      }
+
+      const length = range.end - range.start + 1
+      return new Response(streamFile(filePath, { method: request.method, range }), {
+        status: 206,
+        headers: {
+          ...headers,
+          'Content-Range': `bytes ${range.start}-${range.end}/${size}`,
+          'Content-Length': String(length)
+        }
       })
     } catch (err) {
       console.error('Protocol error:', err)

@@ -41,6 +41,32 @@ function readStoredSmoothMotion () {
   return true
 }
 
+const INTERACTIVE_SELECTOR = [
+  'input',
+  'textarea',
+  'select',
+  'button',
+  'a[href]',
+  '[contenteditable="true"]',
+  '[role="button"]',
+  '[role="slider"]',
+  '[role="checkbox"]',
+  '[role="switch"]',
+  '[role="combobox"]',
+  '[role="menuitem"]',
+  '[role="option"]'
+].join(',')
+
+/**
+ * True when Space/Enter belongs to the focused control rather than the
+ * window-level play/pause shortcut. Checks the event target and its ancestors
+ * so a click on a child of a button or select still counts.
+ */
+function isInteractiveTarget (target) {
+  if (!(target instanceof Element)) return false
+  return !!target.closest(INTERACTIVE_SELECTOR)
+}
+
 export default function App() {
   const [fileInfo, setFileInfo] = useState(null)
   const [fileName, setFileName] = useState('')
@@ -68,6 +94,7 @@ export default function App() {
   const theaterViewRef    = useRef(null)  // imperative handle to TheaterScene — bypasses React
   const lastRawTimeRef    = useRef(0)     // smooth playhead sync baseline
   const lastSyncTimeRef   = useRef(0)     // high-res timestamp of the sync baseline
+  const seekTargetRef     = useRef(null)  // in-flight seek target, while element.seeking
   const smoothMotionRef   = useRef(smoothObjectMotion)
 
   // Track the active temp dirs so we don't delete them while playing!
@@ -86,16 +113,31 @@ export default function App() {
     const rawTime = audioEngine.getCurrentTime()
     const now = performance.now()
 
+    // A seek is asynchronous: the element keeps reporting the old position for
+    // a few frames. Hold the playhead on the requested target until the seek
+    // lands, otherwise the bar visibly snaps back and then forward.
+    let baseTime = rawTime
+    if (seekTargetRef.current !== null) {
+      if (audioEngine.audioEl?.seeking) {
+        baseTime = seekTargetRef.current
+      } else {
+        seekTargetRef.current = null
+      }
+    }
+
     // Align smooth time estimator when the audio playhead moves or seeks
-    if (rawTime !== lastRawTimeRef.current) {
-      lastRawTimeRef.current = rawTime
+    if (baseTime !== lastRawTimeRef.current) {
+      lastRawTimeRef.current = baseTime
       lastSyncTimeRef.current = now
     }
 
     const elapsed = (now - lastSyncTimeRef.current) / 1000
-    // Smoothly estimate current time, limiting the maximum single interpolation step to 100ms
-    // to handle audio pauses, stalls, or browser buffering gracefully.
-    const time = Math.min(rawTime + Math.min(elapsed, 0.1), audioEngine.duration || 99999)
+    // Smoothly estimate current time, limiting the maximum single interpolation
+    // step so a stalled media element does not run the playhead away. The cap
+    // must stay above the media clock's update interval (some decoders only
+    // report currentTime a few times per second), otherwise the bar freezes
+    // between updates.
+    const time = Math.min(baseTime + Math.min(elapsed, 0.25), audioEngine.duration || 99999)
 
     if (metadataParserRef.current) {
       const objs = metadataParserRef.current.getObjectsAtTime(time, smoothMotionRef.current)
@@ -140,6 +182,11 @@ export default function App() {
    * button and by auto-resume after switching files.
    */
   const beginPlayback = useCallback(() => {
+    // No audio element means a visualization-only load (e.g. DAMF without a
+    // companion audio file) or a failed load. Starting the UI loop here would
+    // show a false LIVE state and pin the playhead at 0.
+    if (!audioEngine.audioEl) return
+
     lastRawTimeRef.current = audioEngine.getCurrentTime()
     lastSyncTimeRef.current = performance.now()
 
@@ -173,6 +220,7 @@ export default function App() {
       cancelAnimationFrame(rafRef.current)
       rafRef.current = null
     }
+    seekTargetRef.current = null
     vuMeterEngine.stop()
     audioEngine.stop()
     audioEngine.cleanupGraph()
@@ -214,6 +262,8 @@ export default function App() {
     audioEngine.onEnded = () => {
       wasPlayingRef.current = false
       setIsPlaying(false)
+      // Park the playhead at the true end so the bar reaches 100%.
+      setCurrentTime(audioEngine.duration || 0)
       vuMeterEngine.stop()
     }
 
@@ -499,7 +549,7 @@ export default function App() {
           const audioUrl = `atmos://stream/?path=${encodeURIComponent(safePath)}`
           const loadResult = await audioEngine.loadAudio(audioUrl, caf.channelCount, parser.duration)
           if (!isCurrent()) return
-          setDuration(loadResult.duration)
+          setDuration(loadResult.duration || parser.duration)
           audioEngine.setVolume(volume)
         } else {
           console.warn('[DAMF standalone] CAF audio unavailable:', caf?.error || 'no output')
@@ -545,73 +595,88 @@ export default function App() {
     // Step 2: Determine codec pipeline
     const isTrueHD = audioStream.isTrueHD
     const isEAC3 = audioStream.isEAC3 || audioStream.isAC3
-    // All WAV files are candidates for ADM — the axml chunk check is cheap
-    const isADM = ext === '.wav'
+    // WAV and the broadcast-WAV family can carry ADM XML — the axml chunk
+    // check is cheap. The extension only routes metadata, never the decoder.
+    const isWav = ['.wav', '.bwf', '.bw64', '.rf64', '.w64'].includes(ext)
+    const isADM = isWav
 
-    // Step 3: Decode audio for playback
+    const decodeOptions = {
+      streamIndex: audioStream.index,
+      channels: Math.min(audioStream.channels || 8, 8),
+      sampleRate: audioStream.sampleRate || 48000,
+      sourceChannels: audioStream.channels || 8
+    }
+
+    // Step 3: TrueHD object metadata via truehdd. Audio is still decoded by
+    // FFmpeg in Step 3b (truehdd's multi-channel CAF has no playable layout).
     let audioUrl = null
 
     if (isTrueHD && professionalDecoder) {
-      // TrueHD: truehdd for metadata, FFmpeg fallback in Step 3b for audio
       audioUrl = await decodeTrueHDFull(ctx, filePath, audioStream)
       if (!isCurrent()) return
-    } else if (!isADM) {
-      // Non-ADM formats: FFmpeg standard decode (8ch cap for browser compat)
-      // ADM .wav files are handled in Step 3b via extractWavChannels (no FFmpeg ch limit)
-      const decodeResult = await window.atmosAPI.decodeAudio(filePath, {
-        streamIndex: audioStream.index,
-        channels: Math.min(audioStream.channels || 8, 8),
-        sampleRate: audioStream.sampleRate || 48000,
-        sourceChannels: audioStream.channels || 8
-      })
-      if (decodeResult?.outputDir) trackTempDir(ctx, decodeResult.outputDir)
-      if (!isCurrent()) return
-      if (decodeResult.error) throw new Error(decodeResult.error)
-
-      const safePath = decodeResult.outputPath.replace(/\\/g, '/')
-      audioUrl = `atmos://stream/?path=${encodeURIComponent(safePath)}`
     }
 
-    // Step 3b: No audio URL yet — decode for playback
-    // ADM BWF WAV: use direct binary channel extraction (bypasses FFmpeg 64ch pan limit)
-    // All other formats: FFmpeg decode
+    // Step 3b: Decode audio for playback.
+    // High-channel PCM WAV (ADM masters) uses the binary extractor because
+    // FFmpeg's pan filter tops out at 64 channels. Everything else — including
+    // float/ADPCM/A-law WAV variants — goes through FFmpeg, which is the only
+    // path that can decode those formats.
+    let decodedDuration = 0
+
     if (!audioUrl) {
       let decodeResult
+      // The binary extractor only understands integer PCM. Float (FLT/DBL)
+      // WAVs must go through FFmpeg, otherwise the samples are relabelled as
+      // integer PCM and play as noise.
+      const integerPcm = !audioStream.sampleFmt || /^(u8|s16|s32)$/i.test(audioStream.sampleFmt)
+      const highChannelPcmWav =
+        isWav && audioStream.isPCM && integerPcm && (audioStream.channels || 0) > 8
 
-      if (isADM) {
-        // Direct binary extraction — works for 92, 118, any channel count
+      if (highChannelPcmWav) {
         decodeResult = await window.atmosAPI.extractWavChannels(filePath, { outChannels: 8 })
+        if (decodeResult?.outputDir) trackTempDir(ctx, decodeResult.outputDir)
+        if (!isCurrent()) return
+
+        if (decodeResult?.error) {
+          console.warn('[wav] binary extraction failed, falling back to FFmpeg:', decodeResult.error)
+          decodeResult = await window.atmosAPI.decodeAudio(filePath, decodeOptions)
+          if (decodeResult?.outputDir) trackTempDir(ctx, decodeResult.outputDir)
+          if (!isCurrent()) return
+        }
       } else {
-        decodeResult = await window.atmosAPI.decodeAudio(filePath, {
-          streamIndex: audioStream.index,
-          channels: Math.min(audioStream.channels || 8, 8),
-          sampleRate: audioStream.sampleRate || 48000,
-          sourceChannels: audioStream.channels || 8
-        })
+        decodeResult = await window.atmosAPI.decodeAudio(filePath, decodeOptions)
+        if (decodeResult?.outputDir) trackTempDir(ctx, decodeResult.outputDir)
+        if (!isCurrent()) return
       }
 
-      if (decodeResult?.outputDir) trackTempDir(ctx, decodeResult.outputDir)
-      if (!isCurrent()) return
-
       if (decodeResult && !decodeResult.error) {
+        decodedDuration = decodeResult.duration || 0
         const safePath = decodeResult.outputPath.replace(/\\/g, '/')
         audioUrl = `atmos://stream/?path=${encodeURIComponent(safePath)}`
+      } else if (decodeResult?.error) {
+        throw new Error(decodeResult.error)
       }
     }
 
-    // Step 4: Load audio into engine
-    // Always seed duration from ffprobe — will be overridden once audio canplay fires
-    setDuration(audioStream.duration || 0)
+    // Step 4: Load audio into engine. Prefer the container duration, then the
+    // duration measured from the decoded file (raw .thd/.mlp report none).
+    const playbackDuration = audioStream.duration || decodedDuration || 0
+    setDuration(playbackDuration)
+    if (!audioStream.duration && playbackDuration) {
+      // Raw bitstreams have no container duration; show the decoded length in
+      // Stream Info too instead of "N/A".
+      setFileInfo((prev) => (prev && !prev.duration ? { ...prev, duration: playbackDuration } : prev))
+    }
 
     if (audioUrl) {
       const loadResult = await audioEngine.loadAudio(
         audioUrl,
         Math.min(audioStream.channels || 8, 8),
-        audioStream.duration,
+        playbackDuration,
         audioStream.channelLayout || ''
       )
       if (!isCurrent()) return
-      setDuration(loadResult.duration)
+      setDuration(loadResult.duration || playbackDuration)
       audioEngine.setVolume(volume)
     }
 
@@ -795,8 +860,12 @@ export default function App() {
     audioEngine.stop()
     setIsPlaying(false)
     setCurrentTime(0)
+    seekTargetRef.current = null
     vuMeterEngine.stop()
+    lastObjectsRef.current = []
+    setObjects([])
     setSpeakerGains(new Map())
+    theaterViewRef.current?.resetVisuals()
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current)
       rafRef.current = null
@@ -829,6 +898,7 @@ export default function App() {
   }, [])
 
   const handleSeek = useCallback((time) => {
+    seekTargetRef.current = time
     audioEngine.seek(time)
     setCurrentTime(time)
     lastRawTimeRef.current = time
@@ -918,11 +988,12 @@ export default function App() {
 
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (e.target.tagName === 'INPUT') return
-      if (e.code === 'Space') {
-        e.preventDefault()
-        handlePlay()
-      }
+      if (e.code !== 'Space') return
+      if (e.defaultPrevented) return
+      if (e.metaKey || e.ctrlKey || e.altKey) return
+      if (isInteractiveTarget(e.target)) return
+      e.preventDefault()
+      handlePlay()
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)

@@ -57,9 +57,17 @@ ADM Broadcast Wave (12-channel master, 2 animated objects):
 |---|---|---|
 | TrueHD / MKV, MKA, raw `.thd`/`.truehd`/`.mlp` | DAMF (truehdd decoded) | FFmpeg 7.1 from container (or the raw bitstream) |
 | E-AC-3 JOC / MP4, MKV, .eac3 | Native JOC OAMD parser | FFmpeg decode |
-| ADM BWF / .wav (≤118ch, BW64) | ADM XML (axml chunk) | Binary WAV extractor |
+| ADM BWF / `.wav`, `.bwf`, `.bw64`, `.rf64` (≤118ch) | ADM XML (axml chunk) | Binary WAV extractor |
 | Standalone `.atmos` | DAMF (direct file) | Binary CAF fold-down (stereo WAV) |
-| PCM / WAV, FLAC, MP3, AAC/M4A, Ogg/Opus | None | FFmpeg decode |
+| PCM / WAV, FLAC, MP3, AAC/M4A, Ogg/Opus, ALAC, AIFF, WMA, APE, WavPack… | None | FFmpeg decode |
+| Any video/audio container FFmpeg can demux: MKV, MP4, MOV, M2TS/TS, AVI, WebM, MXF, 3GP, FLV… | None | FFmpeg decode (audio stream) |
+
+The Open dialog, drag & drop, **Open With** and the CLI accept this whole list;
+the actual codec is detected from the file content with `ffprobe`, so a
+misnamed container (e.g. Matroska bytes with an `.m4a` extension) still plays.
+Files whose decoded audio exceeds 8 channels are downmixed to a browser-playable
+8-channel WAV, except ADM/high-channel PCM WAV masters, which are extracted
+channel-by-channel without re-encoding.
 
 ---
 

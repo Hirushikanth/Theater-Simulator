@@ -19,6 +19,7 @@ function checkLayout (layout) {
   const renderer = new VBAPRenderer(layout)
   const panning = layout.speakers.filter(speaker => speaker.role !== 'LFE')
   const maxGain = new Map(panning.map(speaker => [speaker.id, 0]))
+  let worstPowerError = 0
 
   for (let xi = 0; xi <= STEPS; xi++) {
     for (let yi = 0; yi <= STEPS; yi++) {
@@ -27,6 +28,10 @@ function checkLayout (layout) {
         for (const speaker of panning) {
           maxGain.set(speaker.id, Math.max(maxGain.get(speaker.id), gains.get(speaker.id) || 0))
         }
+
+        let power = 0
+        for (const gain of gains.values()) power += gain * gain
+        worstPowerError = Math.max(worstPowerError, Math.abs(power - 1))
       }
     }
   }
@@ -34,6 +39,8 @@ function checkLayout (layout) {
   const unreachable = panning
     .filter(speaker => maxGain.get(speaker.id) < 0.9)
     .map(speaker => `${speaker.id}=${maxGain.get(speaker.id).toFixed(3)}`)
+
+  if (worstPowerError >= 1e-6) unreachable.push(`power:${worstPowerError.toExponential(2)}`)
 
   const subwoofers = layout.speakers.filter(speaker => speaker.role === 'LFE')
   const subGains = renderer.calculateGains(0.5, 0.5, 0)
@@ -57,7 +64,8 @@ function checkLayout (layout) {
 
   console.log(
     `${status} ${layout.id.padEnd(6)} speakers=${String(layout.speakers.length).padStart(2)} ` +
-    `triangles=${String(renderer.triangles.length).padStart(2)} subs=${subCount}` +
+    `triangles=${String(renderer.triangles.length).padStart(2)} subs=${subCount} ` +
+    `powerError=${worstPowerError.toExponential(1)}` +
     (unreachable.length ? ` unreachable: ${unreachable.join(', ')}` : '')
   )
 }

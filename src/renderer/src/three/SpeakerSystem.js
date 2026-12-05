@@ -107,6 +107,24 @@ export class SpeakerSystem {
     }
   }
 
+  /**
+   * Return every speaker to its idle appearance: no glow, no extra emissive
+   * lift. Used when playback stops so the stage does not keep the last frame.
+   */
+  resetGains () {
+    for (const glow of this.speakerGlows.values()) {
+      glow.material.opacity = 0
+      glow.scale.setScalar(1)
+    }
+    for (const [spkId, cube] of this.speakerMeshes) {
+      const speaker = this.speakersById.get(spkId)
+      if (!speaker) continue
+      const rgb = hexToRgb(speaker.color)
+      cube.material.emissive.setRGB(rgb.r * 0.5, rgb.g * 0.5, rgb.b * 0.5)
+      cube.material.emissiveIntensity = 0.8
+    }
+  }
+
   dispose () {
     this.group.traverse(child => {
       if (child.geometry) child.geometry.dispose()

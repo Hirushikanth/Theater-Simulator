@@ -120,7 +120,7 @@ export default function SettingsMenu ({
         aria-label="Settings"
         aria-haspopup="dialog"
         aria-expanded={isOpen}
-        aria-controls="app-settings-panel"
+        aria-controls={isOpen ? 'app-settings-panel' : undefined}
         title="Settings"
       >
         <GearIcon />

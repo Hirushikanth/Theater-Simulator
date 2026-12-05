@@ -822,14 +822,29 @@ html, body, #root {
   border-radius: 3px;
   cursor: pointer;
   position: relative;
-  overflow: hidden;
+  overflow: visible;
+  touch-action: none;
+}
+
+/* Larger hit target without changing the visual track height. */
+.player-progress-track::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -9px;
+  bottom: -9px;
+}
+
+.player-progress-track:focus-visible {
+  outline: 2px solid var(--dolby-blue);
+  outline-offset: 3px;
 }
 
 .player-progress-fill {
   height: 100%;
   background: linear-gradient(90deg, var(--dolby-blue), var(--atmos-violet));
   border-radius: 3px;
-  transition: width 0.1s linear;
   position: relative;
 }
 
@@ -887,6 +902,11 @@ html, body, #root {
   background: rgba(255, 255, 255, 0.1);
   border-radius: 2px;
   outline: none;
+}
+
+.volume-slider:focus-visible {
+  outline: 2px solid var(--color-cyan);
+  outline-offset: 4px;
 }
 
 .volume-slider::-webkit-slider-thumb {

@@ -64,11 +64,12 @@ async function parseWavHeader(fd) {
   const waveId = riffBuf.toString('ascii', 8, 12)
 
   if (waveId !== 'WAVE') throw new Error('Not a WAV/BW64 file')
-  if (riffId !== 'RIFF' && riffId !== 'RF64') {
+  if (riffId !== 'RIFF' && riffId !== 'RF64' && riffId !== 'BW64') {
     throw new Error(`Unknown RIFF type: ${riffId}`)
   }
 
-  const isRF64 = riffId === 'RF64'
+  // RF64 and BW64 both use the ds64 chunk for 64-bit sizes.
+  const isRF64 = riffId === 'RF64' || riffId === 'BW64'
   let pos = 12
 
   let channels = 0, sampleRate = 0, bitDepth = 0
@@ -97,8 +98,14 @@ async function parseWavHeader(fd) {
       const fmtData = Buffer.alloc(Math.min(size, 40))
       await fd.read(fmtData, 0, fmtData.length, pos + 8)
 
-      const audioFormat = fmtData.readUInt16LE(0)
-      if (audioFormat !== 1 && audioFormat !== 0xFFFE) {
+      // WAVEFORMATEXTENSIBLE (0xFFFE) carries the real format in the first
+      // 4 bytes of the SubFormat GUID; accepting it blindly would treat float
+      // data as integer PCM.
+      let audioFormat = fmtData.readUInt16LE(0)
+      if (audioFormat === 0xFFFE && fmtData.length >= 28) {
+        audioFormat = fmtData.readUInt32LE(24)
+      }
+      if (audioFormat !== 1) {
         throw new Error(`Unsupported audio format: 0x${audioFormat.toString(16)} (only PCM supported)`)
       }
 
