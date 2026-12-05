@@ -306,6 +306,30 @@ if (!ONLY || ONLY.includes('g04')) {
   await close()
 }
 
+// ═══════════════════ A-01 — aria-controls only while the panel exists ════════
+if (!ONLY || ONLY.includes('a01')) {
+  const { cdp, close } = await launchAndConnect(T + '/music/sample.wav', 9607)
+  try {
+    await waitFor(cdp, x => x.info?.Codec && !x.loading, 30000)
+    const closed = await cdp.eval(`(() => {
+      const b = document.querySelector('.settings-trigger')
+      return { controls: b?.getAttribute('aria-controls'), expanded: b?.getAttribute('aria-expanded'), panel: !!document.getElementById('app-settings-panel') }
+    })()`)
+    record('A-01a', 'closed settings trigger has no aria-controls', closed?.controls === null && closed?.panel === false,
+      JSON.stringify(closed))
+    await cdp.eval("document.querySelector('.settings-trigger')?.click()")
+    await sleep(200)
+    const open = await cdp.eval(`(() => {
+      const b = document.querySelector('.settings-trigger')
+      const id = b?.getAttribute('aria-controls')
+      return { controls: id, expanded: b?.getAttribute('aria-expanded'), resolves: !!id && !!document.getElementById(id) }
+    })()`)
+    record('A-01b', 'open settings trigger points at the panel', open?.controls === 'app-settings-panel' && open?.resolves === true,
+      JSON.stringify(open))
+  } catch (e) { record('A-01-fatal', 'probe crashed', false, String(e).slice(0, 200)) }
+  await close()
+}
+
 // ═══════════════════ F-23 — atmos:// arbitrary file read ═══════════════════
 if (!ONLY || ONLY.includes('f23')) {
   const { cdp, close } = await launchAndConnect(T + '/music/sample.wav', 9603)
