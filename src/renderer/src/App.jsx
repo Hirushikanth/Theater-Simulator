@@ -75,6 +75,10 @@ export default function App() {
   const streamSelectionRef = useRef(null)
   // Latest loadFile for the OS open-file subscription below (avoids a stale closure)
   const loadFileRef = useRef(null)
+  // Every load gets a generation token; only the newest one may commit state.
+  const loadTokenRef      = useRef(0)
+  // Whether the file being replaced was playing (drives auto-resume on switch).
+  const wasPlayingRef     = useRef(false)
 
   const updateLoop = useCallback(() => {
     if (!audioEngine.isPlaying) return
@@ -131,6 +135,50 @@ export default function App() {
     rafRef.current = requestAnimationFrame(updateLoop)
   }, [])
 
+  /**
+   * Start playback and every loop that follows it. Shared by the transport
+   * button and by auto-resume after switching files.
+   */
+  const beginPlayback = useCallback(() => {
+    lastRawTimeRef.current = audioEngine.getCurrentTime()
+    lastSyncTimeRef.current = performance.now()
+
+    const playback = audioEngine.play()
+    setIsPlaying(true)
+    vuMeterEngine.start()
+
+    if (rafRef.current) cancelAnimationFrame(rafRef.current)
+    rafRef.current = requestAnimationFrame(updateLoop)
+
+    // If the element refuses to play, keep the UI honest.
+    if (playback && typeof playback.catch === 'function') {
+      playback.catch(() => {
+        if (audioEngine.isPlaying) return // a newer play already won
+        setIsPlaying(false)
+        vuMeterEngine.stop()
+        if (rafRef.current) {
+          cancelAnimationFrame(rafRef.current)
+          rafRef.current = null
+        }
+      })
+    }
+  }, [updateLoop])
+
+  /**
+   * Stop audio and every visualization loop, and fully release the media
+   * element. Must run before any old temp directory is deleted.
+   */
+  const teardownPlayback = useCallback(() => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    vuMeterEngine.stop()
+    audioEngine.stop()
+    audioEngine.cleanupGraph()
+    setIsPlaying(false)
+  }, [])
+
   // Apply the selected layout to the panning engine, meters, and (via
   // TheaterView) the 3D speaker array without interrupting playback.
   useEffect(() => {
@@ -164,6 +212,7 @@ export default function App() {
 
   useEffect(() => {
     audioEngine.onEnded = () => {
+      wasPlayingRef.current = false
       setIsPlaying(false)
       vuMeterEngine.stop()
     }
@@ -187,44 +236,88 @@ export default function App() {
   }, [])
 
   /**
-   * Track a temp directory for cleanup later
+   * Track a temp directory for cleanup later. `ctx` scopes it to one load so a
+   * superseded load can only delete directories it created itself.
    */
-  const trackTempDir = (dir) => {
-    if (dir && !activeTempDirsRef.current.includes(dir)) {
+  const trackTempDir = (ctx, dir) => {
+    if (!dir) return
+    if (!ctx.dirs.includes(dir)) ctx.dirs.push(dir)
+    if (!activeTempDirsRef.current.includes(dir)) {
       activeTempDirsRef.current.push(dir)
     }
   }
 
   /**
-   * Cleanup all tracked temp directories
+   * Delete every directory that belonged to a superseded load. Safe because
+   * that load no longer owns a media element.
+   */
+  const discardLoadDirs = (ctx) => {
+    if (!ctx?.dirs?.length) return
+    const dirs = ctx.dirs
+    ctx.dirs = []
+    activeTempDirsRef.current = activeTempDirsRef.current.filter(
+      (dir) => !dirs.includes(dir)
+    )
+    for (const dir of dirs) {
+      try {
+        const cleanup = window.atmosAPI.cleanupTemp(dir)
+        if (cleanup && typeof cleanup.catch === 'function') {
+          cleanup.catch(() => {})
+        }
+      } catch {}
+    }
+  }
+
+  /**
+   * Cleanup all tracked temp directories. Snapshot first so directories added
+   * by a newer load during the awaits are never deleted by this pass.
    */
   const cleanupTrackedDirs = async () => {
-    for (const dir of activeTempDirsRef.current) {
-      await window.atmosAPI.cleanupTemp(dir)
-    }
+    const dirs = activeTempDirsRef.current
     activeTempDirsRef.current = []
+    for (const dir of dirs) {
+      try {
+        await window.atmosAPI.cleanupTemp(dir)
+      } catch {}
+    }
   }
 
   const promptStreamSelection = useCallback((streams) => {
     return new Promise((resolve, reject) => {
-      streamSelectionRef.current = { resolve, reject }
+      const entry = {
+        resolve: (stream) => {
+          if (streamSelectionRef.current === entry) streamSelectionRef.current = null
+          resolve(stream)
+        },
+        reject: (err) => {
+          if (streamSelectionRef.current === entry) streamSelectionRef.current = null
+          reject(err)
+        }
+      }
+      streamSelectionRef.current = entry
       setStreamPickerStreams(streams)
     })
   }, [])
 
-  const handleStreamSelect = useCallback((stream) => {
-    setStreamPickerStreams(null)
+  /**
+   * Supersede an open picker. Without this, the previous loadFile stays
+   * suspended forever when the user switches files instead of choosing.
+   */
+  const cancelPendingStreamSelection = useCallback(() => {
     const pending = streamSelectionRef.current
     streamSelectionRef.current = null
-    pending?.resolve(stream)
+    setStreamPickerStreams(null)
+    pending?.reject(new Error(STREAM_SELECTION_CANCELLED))
+  }, [])
+
+  const handleStreamSelect = useCallback((stream) => {
+    setStreamPickerStreams(null)
+    streamSelectionRef.current?.resolve(stream)
   }, [])
 
   const handleStreamCancel = useCallback(() => {
-    setStreamPickerStreams(null)
-    const pending = streamSelectionRef.current
-    streamSelectionRef.current = null
-    pending?.reject(new Error(STREAM_SELECTION_CANCELLED))
-  }, [])
+    cancelPendingStreamSelection()
+  }, [cancelPendingStreamSelection])
 
   const handleFileOpen = useCallback(async () => {
     if (!window.atmosAPI) {
@@ -235,48 +328,92 @@ export default function App() {
     const filePath = await window.atmosAPI.openFileDialog()
     if (!filePath) return
 
-    await loadFile(filePath)
+    // Use the ref so this callback never captures a stale loadFile.
+    await loadFileRef.current?.(filePath)
   }, [])
 
-  const loadFile = useCallback(async (filePath) => {
+  const loadFile = useCallback(async (filePath, options = {}) => {
     if (!filePath || typeof filePath !== 'string') {
       console.warn('[loadFile] dropped without a file-system path:', filePath)
       setError('That file was dropped without a file-system path — use Open File instead.')
       setIsLoading(false)
       return
     }
+
+    // Claim this load. Any older load still awaiting will see a stale token and
+    // must not commit state.
+    const ctx = { token: ++loadTokenRef.current, dirs: [] }
+    const isCurrent = () => ctx.token === loadTokenRef.current
+
+    // Remember intent so a switch while playing resumes the new file. Keep an
+    // earlier intent when loads supersede each other before playback starts.
+    wasPlayingRef.current = wasPlayingRef.current || !!audioEngine.isPlaying
+
+    // The previous picker (if any) belongs to the file we are replacing.
+    cancelPendingStreamSelection()
+
+    // Tear down BEFORE touching state or files: this releases the old <audio>
+    // element so its temp directory can be deleted safely.
+    teardownPlayback()
+
     setIsLoading(true)
     setError(null)
-    setStreamPickerStreams(null)
     setObjects([])
     setMetadataSource(null)
     setCurrentTime(0)
     setSpeakerGains(new Map())
+    setFileInfo(null)
+    setDuration(0)
     metadataParserRef.current = null
     lastObjectsRef.current    = []   // reset so first frame of new file is never skipped
+    lastRawTimeRef.current    = 0
+    lastSyncTimeRef.current   = 0
     // Clear the scene immediately on new file load
     if (theaterViewRef.current) theaterViewRef.current.updateObjects([])
 
     try {
       setFileName(getFileName(filePath))
 
-      // Cleanup PREVIOUS temp directories before creating new ones
+      // Safe now: no media element streams from these directories any more.
       await cleanupTrackedDirs()
+      if (!isCurrent()) {
+        discardLoadDirs(ctx)
+        return
+      }
 
       const ext = getFileExtension(filePath)
 
       // Route based on file extension
       if (ext === '.atmos') {
         // Standalone .atmos file — DAMF root file with companion files
-        await loadAtmosStandalone(filePath)
+        await loadAtmosStandalone(ctx, filePath)
       } else {
         // Container or raw file — analyze with ffprobe first
-        await loadAnalyzedFile(filePath, ext)
+        await loadAnalyzedFile(ctx, filePath, ext, options)
+      }
+
+      if (!isCurrent()) {
+        discardLoadDirs(ctx)
+        return
       }
 
       setIsLoading(false)
+
+      // Preserve the user's intent across a switch. No audio element means a
+      // visualization-only file (e.g. DAMF without companion audio).
+      const shouldResume = wasPlayingRef.current
+      wasPlayingRef.current = false
+      if (shouldResume && audioEngine.audioEl) beginPlayback()
     } catch (err) {
+      if (!isCurrent()) {
+        discardLoadDirs(ctx)
+        return
+      }
+      wasPlayingRef.current = false
       if (err?.message === STREAM_SELECTION_CANCELLED) {
+        // Nothing was loaded and the old file is already torn down — show the
+        // empty state instead of keeping the cancelled filename.
+        setFileName('')
         setIsLoading(false)
         return
       }
@@ -284,7 +421,14 @@ export default function App() {
       setError(err.message)
       setIsLoading(false)
     }
-  }, [volume, enableSyntheticUpmix, useProfessionalDecoder])
+  }, [
+    volume,
+    enableSyntheticUpmix,
+    useProfessionalDecoder,
+    beginPlayback,
+    teardownPlayback,
+    cancelPendingStreamSelection
+  ])
 
   // Keep the OS open-file subscription pointed at the latest loadFile
   loadFileRef.current = loadFile
@@ -293,7 +437,8 @@ export default function App() {
    * Load a standalone .atmos file (DAMF root).
    * Looks for companion .atmos.metadata and .atmos.audio files.
    */
-  const loadAtmosStandalone = async (filePath) => {
+  const loadAtmosStandalone = async (ctx, filePath) => {
+    const isCurrent = () => ctx.token === loadTokenRef.current
     try {
       // The .atmos file is the root; companion files share the same prefix
       // e.g., myfile.atmos, myfile.atmos.metadata, myfile.atmos.audio
@@ -302,12 +447,14 @@ export default function App() {
 
       // Read root file
       const rootContent = await window.atmosAPI.readText(filePath)
+      if (!isCurrent()) return
       if (!rootContent || rootContent.error) {
         throw new Error('Failed to read .atmos root file')
       }
 
       // Read metadata file
       const metadataContent = await window.atmosAPI.readText(metadataPath)
+      if (!isCurrent()) return
       if (!metadataContent || metadataContent.error) {
         throw new Error('Companion .atmos.metadata file not found')
       }
@@ -345,20 +492,24 @@ export default function App() {
       // visualization-only (the previous behaviour).
       try {
         const caf = await window.atmosAPI.extractCafAudio(audioPath, { outChannels: 2 })
+        if (caf?.outputDir) trackTempDir(ctx, caf.outputDir)
+        if (!isCurrent()) return
         if (caf && !caf.error) {
-          trackTempDir(caf.outputDir)
           const safePath = caf.outputPath.replace(/\\/g, '/')
           const audioUrl = `atmos://stream/?path=${encodeURIComponent(safePath)}`
           const loadResult = await audioEngine.loadAudio(audioUrl, caf.channelCount, parser.duration)
+          if (!isCurrent()) return
           setDuration(loadResult.duration)
           audioEngine.setVolume(volume)
         } else {
           console.warn('[DAMF standalone] CAF audio unavailable:', caf?.error || 'no output')
         }
       } catch (cafErr) {
+        if (!isCurrent()) return
         console.warn('[DAMF standalone] CAF audio extraction failed:', cafErr?.message || cafErr)
       }
     } catch (err) {
+      if (!isCurrent()) return
       console.error('Standalone .atmos load error:', err)
       throw err
     }
@@ -367,9 +518,15 @@ export default function App() {
   /**
    * Standard load path: analyze with ffprobe, then route by codec.
    */
-  const loadAnalyzedFile = async (filePath, ext) => {
+  const loadAnalyzedFile = async (ctx, filePath, ext, options = {}) => {
+    const isCurrent = () => ctx.token === loadTokenRef.current
+    // The toggle handler passes the new value explicitly so it is not read
+    // from a stale closure while React state is still updating.
+    const professionalDecoder = options.useProfessionalDecoder ?? useProfessionalDecoder
+
     // Step 1: Analyze file
     const analysis = await window.atmosAPI.analyzeFile(filePath)
+    if (!isCurrent()) return
     if (analysis.error) throw new Error(analysis.error)
 
     const streams = analysis.audioStreams
@@ -377,6 +534,7 @@ export default function App() {
 
     // Single audio stream (e.g. .m4a + cover art) — no picker needed.
     const audioStream = streams.length === 1 ? streams[0] : await promptStreamSelection(streams)
+    if (!isCurrent()) return
 
     setFileInfo({
       ...audioStream,
@@ -393,9 +551,10 @@ export default function App() {
     // Step 3: Decode audio for playback
     let audioUrl = null
 
-    if (isTrueHD && useProfessionalDecoder) {
+    if (isTrueHD && professionalDecoder) {
       // TrueHD: truehdd for metadata, FFmpeg fallback in Step 3b for audio
-      audioUrl = await decodeTrueHDFull(filePath, audioStream)
+      audioUrl = await decodeTrueHDFull(ctx, filePath, audioStream)
+      if (!isCurrent()) return
     } else if (!isADM) {
       // Non-ADM formats: FFmpeg standard decode (8ch cap for browser compat)
       // ADM .wav files are handled in Step 3b via extractWavChannels (no FFmpeg ch limit)
@@ -405,9 +564,10 @@ export default function App() {
         sampleRate: audioStream.sampleRate || 48000,
         sourceChannels: audioStream.channels || 8
       })
+      if (decodeResult?.outputDir) trackTempDir(ctx, decodeResult.outputDir)
+      if (!isCurrent()) return
       if (decodeResult.error) throw new Error(decodeResult.error)
 
-      trackTempDir(decodeResult.outputDir)
       const safePath = decodeResult.outputPath.replace(/\\/g, '/')
       audioUrl = `atmos://stream/?path=${encodeURIComponent(safePath)}`
     }
@@ -430,8 +590,10 @@ export default function App() {
         })
       }
 
+      if (decodeResult?.outputDir) trackTempDir(ctx, decodeResult.outputDir)
+      if (!isCurrent()) return
+
       if (decodeResult && !decodeResult.error) {
-        trackTempDir(decodeResult.outputDir)
         const safePath = decodeResult.outputPath.replace(/\\/g, '/')
         audioUrl = `atmos://stream/?path=${encodeURIComponent(safePath)}`
       }
@@ -448,6 +610,7 @@ export default function App() {
         audioStream.duration,
         audioStream.channelLayout || ''
       )
+      if (!isCurrent()) return
       setDuration(loadResult.duration)
       audioEngine.setVolume(volume)
     }
@@ -455,18 +618,22 @@ export default function App() {
     // Step 5: Parse metadata (unless TrueHD already did it in step 3)
     if (!metadataParserRef.current) {
       if (isEAC3) {
-        await parseEAC3Metadata(filePath, audioStream)
+        await parseEAC3Metadata(ctx, filePath, audioStream)
+        if (!isCurrent()) return
         if (!metadataParserRef.current && audioStream.isAtmos) {
           setMetadataSource('joc-encrypted')
         }
       } else if (isADM) {
-        await parseADMMetadata(filePath)
-      } else if (isTrueHD && !useProfessionalDecoder) {
+        await parseADMMetadata(ctx, filePath)
+        if (!isCurrent()) return
+      } else if (isTrueHD && !professionalDecoder) {
         if (audioStream.isAtmos) {
           setMetadataSource('mat-encrypted')
         }
       }
     }
+
+    if (!isCurrent()) return
 
     // Step 6: Fallback
     if (!metadataParserRef.current && enableSyntheticUpmix) {
@@ -488,7 +655,8 @@ export default function App() {
    *
    * Returns null so loadAnalyzedFile falls through to its FFmpeg audio path (Step 4).
    */
-  const decodeTrueHDFull = async (filePath, audioStream) => {
+  const decodeTrueHDFull = async (ctx, filePath, audioStream) => {
+    const isCurrent = () => ctx.token === loadTokenRef.current
     try {
       const result = await window.atmosAPI.decodeTrueHD(filePath, {
         presentation: 3,
@@ -496,15 +664,17 @@ export default function App() {
         streamIndex: audioStream.index
       })
 
-      if (result.error) {
+      // Track temp dirs immediately, even if this load is stale, so the
+      // discard path can remove them.
+      if (result?.outputDir) trackTempDir(ctx, result.outputDir)
+      if (result?.wavDir) trackTempDir(ctx, result.wavDir)
+      if (!isCurrent()) return null
+
+      if (result?.error) {
         console.warn('truehdd decode error:', result.error)
         setMetadataSource('mat-encrypted')
         return null
       }
-
-      // Track temp dirs for cleanup (metadata files, bitstream extraction)
-      trackTempDir(result.outputDir)
-      if (result.wavDir) trackTempDir(result.wavDir)
 
       // Parse DAMF metadata — this is the sole purpose of truehdd here
       if (result.metadataContent) {
@@ -530,20 +700,24 @@ export default function App() {
       // Return null — let loadAnalyzedFile handle audio via FFmpeg (Step 4 below)
       return null
     } catch (err) {
+      if (!isCurrent()) return null
       console.warn('TrueHD full decode failed:', err)
       setMetadataSource('mat-encrypted')
       return null
     }
   }
 
-  const parseEAC3Metadata = async (filePath, audioStream) => {
+  const parseEAC3Metadata = async (ctx, filePath, audioStream) => {
+    const isCurrent = () => ctx.token === loadTokenRef.current
     try {
       const bsResult = await window.atmosAPI.extractBitstream(filePath, {
         streamIndex: audioStream.index
       })
+      if (!isCurrent()) return
       if (bsResult.error) return
 
       const bsData = await window.atmosAPI.readBinary(bsResult.outputPath)
+      if (!isCurrent()) return
       if (bsData.error) return
 
       const parser = new EAC3Parser()
@@ -559,14 +733,17 @@ export default function App() {
         setMetadataSource('joc-encrypted')
       }
     } catch (err) {
+      if (!isCurrent()) return
       console.warn('EAC3 metadata parse failed:', err)
     }
   }
 
-  const parseADMMetadata = async (filePath) => {
+  const parseADMMetadata = async (ctx, filePath) => {
+    const isCurrent = () => ctx.token === loadTokenRef.current
     try {
       // Use efficient axml-only reading instead of loading entire file
       const xmlString = await window.atmosAPI.readAXMLChunk(filePath)
+      if (!isCurrent()) return
 
       if (xmlString && !xmlString.error) {
         const parser = new ADMParser()
@@ -582,6 +759,7 @@ export default function App() {
 
       // Fallback: try loading the full file (for small files or non-standard containers)
       const wavData = await window.atmosAPI.readBinary(filePath)
+      if (!isCurrent()) return
       if (wavData && !wavData.error) {
         const parser = new ADMParser()
         const result = parser.parse(wavData)
@@ -592,33 +770,37 @@ export default function App() {
         }
       }
     } catch (err) {
+      if (!isCurrent()) return
       console.warn('ADM parse failed:', err)
     }
   }
 
   const handlePlay = useCallback(() => {
     if (isPlaying) {
+      wasPlayingRef.current = false
       audioEngine.pause()
       setIsPlaying(false)
       vuMeterEngine.stop()
-      if (rafRef.current) cancelAnimationFrame(rafRef.current)
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current)
+        rafRef.current = null
+      }
     } else {
-      lastRawTimeRef.current = audioEngine.getCurrentTime()
-      lastSyncTimeRef.current = performance.now()
-      audioEngine.play()
-      setIsPlaying(true)
-      vuMeterEngine.start()
-      rafRef.current = requestAnimationFrame(updateLoop)
+      beginPlayback()
     }
-  }, [isPlaying, updateLoop])
+  }, [isPlaying, beginPlayback])
 
   const handleStop = useCallback(() => {
+    wasPlayingRef.current = false
     audioEngine.stop()
     setIsPlaying(false)
     setCurrentTime(0)
     vuMeterEngine.stop()
     setSpeakerGains(new Map())
-    if (rafRef.current) cancelAnimationFrame(rafRef.current)
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
   }, [])
 
   const syncObjectsAt = useCallback((time, smooth) => {
@@ -725,9 +907,12 @@ export default function App() {
   }, [fileInfo, metadataSource])
 
   const handleToggleProfessional = useCallback((e) => {
-    setUseProfessionalDecoder(e.target.checked)
+    const next = e.target.checked
+    setUseProfessionalDecoder(next)
     if (fileInfo && fileInfo.isTrueHD && fileInfo.isAtmos) {
-      loadFile(fileInfo.filePath)
+      // Pass the new value explicitly — the loadFile closure still sees the
+      // previous state value during this render.
+      loadFile(fileInfo.filePath, { useProfessionalDecoder: next })
     }
   }, [fileInfo, loadFile])
 
