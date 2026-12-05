@@ -343,6 +343,59 @@ if (!ONLY || ONLY.includes('a01')) {
   await close()
 }
 
+// ═══════════════════ F-22 — cancel the stream picker ═══════════════════
+if (!ONLY || ONLY.includes('f22')) {
+  const { cdp, close } = await launchAndConnect(T + '/atmos-video/Dolby Amaze.ATMOS.m2ts', 9608)
+  try {
+    const picker = await waitFor(cdp, x => x.picker, 45000)
+    record('F-22a', 'multi-stream file prompts the picker', !!picker?.picker, `picker=${picker?.picker}`)
+    await cdp.eval("[...document.querySelectorAll('.stream-selector-footer .btn')].find(b => /cancel/i.test(b.textContent))?.click()")
+    const after = await waitFor(cdp, x => !x.picker && !x.loading, 15000)
+    const dropZone = await cdp.eval("!!document.querySelector('#drop-zone')")
+    record('F-22b', 'cancel returns to the empty state', !after?.picker && !after?.titlebar && !after?.info?.Codec &&
+      after?.playTitle === 'Play' && after?.activeObjects === 0,
+      `picker=${after?.picker} titlebar=${JSON.stringify(after?.titlebar)} codec=${JSON.stringify(after?.info?.Codec)} play=${after?.playTitle} objects=${after?.activeObjects}`)
+    record('F-22c', 'cancel shows no error badge', !after?.errorBadge, `errorBadge=${after?.errorBadge}`)
+    record('F-22d', 'cancel shows the drop zone', dropZone, `dropZone=${dropZone}`)
+    await cdp.screenshot(join(OUT, 'shots', 'f22-after-cancel.png'))
+  } catch (e) { record('F-22-fatal', 'probe crashed', false, String(e).slice(0, 200)) }
+  await close()
+}
+
+// ═══════════════════ F-24 — failed load must not leave stale playback ═══════
+if (!ONLY || ONLY.includes('f24')) {
+  const broken = join(OUT, 'f24-broken.wav')
+  writeFileSync(broken, 'this is not a wave file\n')
+  const { cdp, close, logs } = await launchAndConnect(T + '/music/sample.wav', 9609)
+  try {
+    await waitFor(cdp, x => x.info?.Codec && !x.loading, 30000)
+    await cdp.eval("document.querySelector('.player-btn-play')?.click()")
+    await sleep(1200)
+    const before = await cdp.eval(PROBE_FN)
+    record('F-24a', 'baseline file is playing', before?.playTitle === 'Pause', `play=${before?.playTitle}`)
+
+    // Drop a corrupt file onto the app, the same path a user takes.
+    const data = { items: [], files: [broken], dragOperationsMask: 1 }
+    for (const type of ['dragEnter', 'dragOver', 'drop']) {
+      await cdp.send('Input.dispatchDragEvent', { type, x: 400, y: 400, data })
+      await sleep(120)
+    }
+
+    const failed = await waitFor(cdp, x => x.errorBadge && !x.loading, 45000)
+    const streamErrors = (logs || []).filter(l => /Failed to stream audio|status of 40[34]|status of 50[0-9]/.test(l.text || ''))
+    record('F-24b', 'failed load shows the error badge', !!failed?.errorBadge, `errorBadge=${failed?.errorBadge}`)
+    record('F-24c', 'failed load stops playback and resets time', failed?.playTitle === 'Play' && failed?.times?.[0] === '00:00',
+      `play=${failed?.playTitle} times=${JSON.stringify(failed?.times)}`)
+    record('F-24d', 'failed load clears the previous codec badge', !failed?.badges?.some(b => /PCM|ATMOS|DAMF|JOC|E-AC-3|AC-3|TrueHD/i.test(b)),
+      `badges=${JSON.stringify(failed?.badges)}`)
+    record('F-24e', 'failed load leaves no stale objects', failed?.activeObjects === 0, `objects=${failed?.activeObjects}`)
+    record('F-24f', 'no repeated stream 404/500 after failed load', streamErrors.length === 0,
+      `stream errors=${streamErrors.length} ${streamErrors.slice(0, 2).map(e => e.text).join(' | ')}`)
+    await cdp.screenshot(join(OUT, 'shots', 'f24-after-failed-drop.png'))
+  } catch (e) { record('F-24-fatal', 'probe crashed', false, String(e).slice(0, 200)) }
+  await close()
+}
+
 // ═══════════════════ F-23 — atmos:// arbitrary file read ═══════════════════
 if (!ONLY || ONLY.includes('f23')) {
   const { cdp, close } = await launchAndConnect(T + '/music/sample.wav', 9603)
