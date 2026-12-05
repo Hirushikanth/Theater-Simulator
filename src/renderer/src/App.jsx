@@ -140,6 +140,11 @@ export default function App() {
    * button and by auto-resume after switching files.
    */
   const beginPlayback = useCallback(() => {
+    // No audio element means a visualization-only load (e.g. DAMF without a
+    // companion audio file) or a failed load. Starting the UI loop here would
+    // show a false LIVE state and pin the playhead at 0.
+    if (!audioEngine.audioEl) return
+
     lastRawTimeRef.current = audioEngine.getCurrentTime()
     lastSyncTimeRef.current = performance.now()
 
@@ -214,6 +219,8 @@ export default function App() {
     audioEngine.onEnded = () => {
       wasPlayingRef.current = false
       setIsPlaying(false)
+      // Park the playhead at the true end so the bar reaches 100%.
+      setCurrentTime(audioEngine.duration || 0)
       vuMeterEngine.stop()
     }
 
@@ -499,7 +506,7 @@ export default function App() {
           const audioUrl = `atmos://stream/?path=${encodeURIComponent(safePath)}`
           const loadResult = await audioEngine.loadAudio(audioUrl, caf.channelCount, parser.duration)
           if (!isCurrent()) return
-          setDuration(loadResult.duration)
+          setDuration(loadResult.duration || parser.duration)
           audioEngine.setVolume(volume)
         } else {
           console.warn('[DAMF standalone] CAF audio unavailable:', caf?.error || 'no output')

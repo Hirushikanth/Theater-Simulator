@@ -83,7 +83,7 @@ export class AudioEngine {
 
     this.channelCount = knownChannelCount || 8
     this.channelLayout = knownLayout || ''
-    this.duration = knownDuration || 0
+    this.duration = Number.isFinite(knownDuration) && knownDuration > 0 ? knownDuration : 0
 
     // Capture the element for THIS load. Handlers only ever touch `el`, never
     // the mutable this.audioEl, so a late canplay from a superseded load can
@@ -102,8 +102,10 @@ export class AudioEngine {
           return
         }
         try {
-          // Native element sometimes provides higher precision duration once loaded
-          if (el.duration && isFinite(el.duration)) {
+          // Keep the finest duration available: the decoded file's own
+          // duration when the media element can report it, otherwise the value
+          // supplied by ffprobe/the decoded output.
+          if (Number.isFinite(el.duration) && el.duration > 0) {
             this.duration = el.duration
           }
           this.setupGraph(el)
@@ -344,8 +346,16 @@ export class AudioEngine {
    * Seek to a specific time
    */
   seek(time) {
-    if (this.audioEl) {
-      this.audioEl.currentTime = Math.max(0, Math.min(time, this.duration))
+    if (!this.audioEl || !Number.isFinite(time)) return
+    const elementDuration = this.audioEl.duration
+    const max = Number.isFinite(this.duration) && this.duration > 0
+      ? this.duration
+      : (Number.isFinite(elementDuration) && elementDuration > 0 ? elementDuration : null)
+    const target = Math.max(0, max === null ? time : Math.min(time, max))
+    try {
+      this.audioEl.currentTime = target
+    } catch {
+      // Ignore seeks before the element has metadata; the next one will land.
     }
   }
 

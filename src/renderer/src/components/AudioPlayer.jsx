@@ -1,36 +1,83 @@
-import React, { useCallback } from 'react'
-import { formatTime, formatCodecName } from '../utils/helpers'
+import React, { useCallback, useRef, useState } from 'react'
+import { formatTime } from '../utils/helpers'
 
 export default function AudioPlayer({
   isPlaying, currentTime, duration, volume, fileInfo,
   metadataSource, objectCount, onPlay, onStop, onSeek, onVolumeChange
 }) {
-  const [isDragging, setIsDragging] = React.useState(false)
-  const trackRef = React.useRef(null)
+  // While the user drags, the fill follows the pointer locally. Audio seeks
+  // are throttled and then committed on release so a long decode is not
+  // re-seeked on every mouse move.
+  const [dragRatio, setDragRatio] = useState(null)
+  const dragRatioRef = useRef(null)
+  const trackRef = useRef(null)
+  const lastSeekAtRef = useRef(0)
 
-  const progress = duration > 0 ? (currentTime / duration) * 100 : 0
+  const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0
+  const playedRatio = safeDuration > 0
+    ? Math.min(1, Math.max(0, (currentTime || 0) / safeDuration))
+    : 0
+  const shownRatio = dragRatio ?? playedRatio
+  const progress = shownRatio * 100
 
-  const updateProgress = useCallback((clientX) => {
-    if (!trackRef.current) return
-    const rect = trackRef.current.getBoundingClientRect()
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
-    onSeek(ratio * duration)
-  }, [duration, onSeek])
+  const ratioFromClientX = useCallback((clientX) => {
+    const rect = trackRef.current?.getBoundingClientRect()
+    if (!rect || rect.width <= 0) return 0
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
+  }, [])
+
+  const seekToRatio = useCallback((ratio) => {
+    if (safeDuration <= 0) return
+    onSeek(Math.max(0, Math.min(1, ratio)) * safeDuration)
+  }, [safeDuration, onSeek])
 
   const handlePointerDown = useCallback((e) => {
-    setIsDragging(true)
-    updateProgress(e.clientX)
-    e.target.setPointerCapture(e.pointerId)
-  }, [updateProgress])
+    if (safeDuration <= 0) return
+    if (typeof e.button === 'number' && e.button !== 0) return
+    const ratio = ratioFromClientX(e.clientX)
+    dragRatioRef.current = ratio
+    setDragRatio(ratio)
+    lastSeekAtRef.current = performance.now()
+    seekToRatio(ratio)
+    try { e.currentTarget.setPointerCapture(e.pointerId) } catch {}
+    e.preventDefault()
+  }, [ratioFromClientX, seekToRatio])
 
   const handlePointerMove = useCallback((e) => {
-    if (isDragging) updateProgress(e.clientX)
-  }, [isDragging, updateProgress])
+    if (dragRatioRef.current === null) return
+    const ratio = ratioFromClientX(e.clientX)
+    // Update the live ref synchronously so a fast move+release in the same
+    // tick still commits the release position, not the press position.
+    dragRatioRef.current = ratio
+    setDragRatio(ratio)
+    const now = performance.now()
+    if (now - lastSeekAtRef.current > 120) {
+      lastSeekAtRef.current = now
+      seekToRatio(ratio)
+    }
+  }, [ratioFromClientX, seekToRatio])
 
-  const handlePointerUp = useCallback((e) => {
-    setIsDragging(false)
-    e.target.releasePointerCapture(e.pointerId)
-  }, [])
+  const endDrag = useCallback((e) => {
+    const ratio = dragRatioRef.current
+    if (ratio === null) return
+    seekToRatio(ratio)
+    dragRatioRef.current = null
+    setDragRatio(null)
+    try { e.currentTarget.releasePointerCapture(e.pointerId) } catch {}
+  }, [seekToRatio])
+
+  const handleKeyDown = useCallback((e) => {
+    if (safeDuration <= 0) return
+    let nextRatio = null
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') nextRatio = playedRatio - 5 / safeDuration
+    else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') nextRatio = playedRatio + 5 / safeDuration
+    else if (e.key === 'Home') nextRatio = 0
+    else if (e.key === 'End') nextRatio = 1
+    if (nextRatio === null) return
+    e.preventDefault()
+    e.stopPropagation()
+    seekToRatio(nextRatio)
+  }, [playedRatio, safeDuration, seekToRatio])
 
   const handleVolumeInput = useCallback((e) => {
     onVolumeChange(parseFloat(e.target.value))
@@ -61,14 +108,22 @@ export default function AudioPlayer({
 
       {/* Timeline */}
       <div className="player-timeline">
-        <div 
-          className="player-progress-track" 
+        <div
+          className="player-progress-track"
           ref={trackRef}
+          role="slider"
+          tabIndex={safeDuration > 0 ? 0 : -1}
+          aria-label="Playback position"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(safeDuration)}
+          aria-valuenow={Math.round(currentTime || 0)}
+          aria-valuetext={`${formatTime(currentTime)} of ${formatTime(duration)}`}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          style={{ cursor: 'pointer', userSelect: 'none' }}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          onKeyDown={handleKeyDown}
+          style={{ cursor: safeDuration > 0 ? 'pointer' : 'default', userSelect: 'none' }}
         >
           <div className="player-progress-fill" style={{ width: `${progress}%` }} />
         </div>

@@ -822,7 +822,23 @@ html, body, #root {
   border-radius: 3px;
   cursor: pointer;
   position: relative;
-  overflow: hidden;
+  overflow: visible;
+  touch-action: none;
+}
+
+/* Larger hit target without changing the visual track height. */
+.player-progress-track::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -9px;
+  bottom: -9px;
+}
+
+.player-progress-track:focus-visible {
+  outline: 2px solid var(--dolby-blue);
+  outline-offset: 3px;
 }
 
 .player-progress-fill {
