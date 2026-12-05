@@ -1,7 +1,7 @@
 # Atmos Theater Visualizer 🎬
 
 ![macOS arm64](https://img.shields.io/badge/macOS-arm64-black?logo=apple)
-![version](https://img.shields.io/badge/version-1.0.0-blue)
+![version](https://img.shields.io/badge/version-1.1.0-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 [![download](https://img.shields.io/badge/download-releases-purple)](https://github.com/Hirushikanth/Theater-Simulator/releases/latest)
 
@@ -80,9 +80,9 @@ Grab the latest `Atmos Theater Visualizer-*-arm64.dmg` (or `.zip`) from
 drag the app to **Applications**, and launch it. FFmpeg/ffprobe and truehdd are
 bundled — no setup needed.
 
-> **First launch:** the build is Developer-ID signed but not notarized, so macOS
-> may block it. Right-click the app → **Open** → **Open** once; afterwards it
-> launches normally.
+> **First launch:** the build is signed but not notarized, so macOS may block
+> it. Right-click the app → **Open** → **Open** once; afterwards it launches
+> normally.
 
 ### Build from source
 
