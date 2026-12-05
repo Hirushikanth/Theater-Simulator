@@ -41,6 +41,32 @@ function readStoredSmoothMotion () {
   return true
 }
 
+const INTERACTIVE_SELECTOR = [
+  'input',
+  'textarea',
+  'select',
+  'button',
+  'a[href]',
+  '[contenteditable="true"]',
+  '[role="button"]',
+  '[role="slider"]',
+  '[role="checkbox"]',
+  '[role="switch"]',
+  '[role="combobox"]',
+  '[role="menuitem"]',
+  '[role="option"]'
+].join(',')
+
+/**
+ * True when Space/Enter belongs to the focused control rather than the
+ * window-level play/pause shortcut. Checks the event target and its ancestors
+ * so a click on a child of a button or select still counts.
+ */
+function isInteractiveTarget (target) {
+  if (!(target instanceof Element)) return false
+  return !!target.closest(INTERACTIVE_SELECTOR)
+}
+
 export default function App() {
   const [fileInfo, setFileInfo] = useState(null)
   const [fileName, setFileName] = useState('')
@@ -940,11 +966,12 @@ export default function App() {
 
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (e.target.tagName === 'INPUT') return
-      if (e.code === 'Space') {
-        e.preventDefault()
-        handlePlay()
-      }
+      if (e.code !== 'Space') return
+      if (e.defaultPrevented) return
+      if (e.metaKey || e.ctrlKey || e.altKey) return
+      if (isInteractiveTarget(e.target)) return
+      e.preventDefault()
+      handlePlay()
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)

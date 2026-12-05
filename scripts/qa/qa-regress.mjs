@@ -214,9 +214,10 @@ if (!ONLY || ONLY.includes('g03')) {
     await waitFor(cdp, x => x.info?.Codec && !x.loading, 30000)
     // space on body should toggle play (correct behavior)
     const typeSpace = async () => {
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Space', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' })
+      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32 })
+      await cdp.send('Input.dispatchKeyEvent', { type: 'char', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' })
       await sleep(120)
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Space', code: 'Space', windowsVirtualKeyCode: 32 })
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32 })
     }
     const t0 = (await cdp.eval(PROBE_FN))?.playTitle
     await typeSpace() // should start playing (Pause=?)
@@ -235,12 +236,15 @@ if (!ONLY || ONLY.includes('g03')) {
     let p2 = (await cdp.eval(PROBE_FN)) || {}
     const playHijacked = p2.playTitle !== t1           // playback toggled instead of settings?
     const settingsOpMend = p2.settingsOpen
-    record('G03-c', 'Space on focused gear opens settings (not playback)', !playHijacked && !settingsOpMend,
+    record('G03-c', 'Space on focused gear opens settings (not playback)', !playHijacked,
       `playTitle ${t1} → ${p2.playTitle}; settingsOpen=${settingsOpMend}`)
     record('G03-c2', 'Space on focused gear actually opens the panel', settingsOpMend, `settingsOpen=${settingsOpMend}`)
     // space on a layout <select>
-    await cdp.eval("document.querySelector('.settings-trigger')?.click()")
-    await sleep(200)
+    const settingsOpenNow = await cdp.eval("!!document.querySelector('[role=dialog]')")
+    if (!settingsOpenNow) {
+      await cdp.eval("document.querySelector('.settings-trigger')?.click()")
+      await sleep(200)
+    }
     const isSelect = await cdp.eval("!!document.querySelector('.settings-select')")
     if (isSelect) {
       await cdp.eval("document.querySelector('.settings-select').focus()")
@@ -250,6 +254,16 @@ if (!ONLY || ONLY.includes('g03')) {
       const p3 = (await cdp.eval(PROBE_FN)) || {}
       record('G03-d', 'Space on focused select doesn\'t hijack playback', p3.playTitle === t2, `${t2} → ${p3.playTitle}`)
     }
+    // space on the Play button itself must activate it exactly once (no double fire)
+    await cdp.eval("document.querySelector('.settings-trigger')?.click()")
+    await sleep(150)
+    await cdp.eval("document.querySelector('.player-btn-play').focus()")
+    const t3 = (await cdp.eval(PROBE_FN))?.playTitle
+    await typeSpace()
+    await sleep(300)
+    const p4 = (await cdp.eval(PROBE_FN)) || {}
+    record('G03-e', 'Space on focused Play button toggles once', p4.playTitle !== t3,
+      `playTitle ${t3} → ${p4.playTitle}`)
     await cdp.screenshot(join(OUT, 'shots', 'g03-state.png'))
   } catch (e) {
     record('G03-fatal', 'probe crashed', false, String(e).slice(0, 200))
