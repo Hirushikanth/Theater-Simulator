@@ -396,6 +396,25 @@ if (!ONLY || ONLY.includes('f24')) {
   await close()
 }
 
+// ═══════════════════ QA-1 — custom protocol stream resolves ═════════════════
+if (!ONLY || ONLY.includes('qa1')) {
+  const { cdp, close, logs } = await launchAndConnect(T + '/music/sample2.mp3', 9610)
+  try {
+    const loaded = await waitFor(cdp, x => x.info?.Codec && !x.loading, 30000)
+    const streamErrors = (logs || []).filter(l => /Failed to load resource.*404|Failed to stream audio/.test(l.text || ''))
+    record('QA-1a', 'sample2.mp3 loads without stream errors', !!loaded?.info?.Codec && !loaded?.errorBadge && streamErrors.length === 0,
+      `codec=${JSON.stringify(loaded?.info?.Codec)} errorBadge=${loaded?.errorBadge} streamErrors=${streamErrors.length}`)
+    await cdp.eval("document.querySelector('.player-btn-play')?.click()")
+    await sleep(1500)
+    const playing = await cdp.eval(PROBE_FN)
+    record('QA-1b', 'sample2.mp3 plays past 00:00', playing?.playTitle === 'Pause' && playing?.times?.[0] !== '00:00',
+      `play=${playing?.playTitle} times=${JSON.stringify(playing?.times)}`)
+    record('QA-1c', 'no stream errors during playback', streamErrors.length === 0,
+      `streamErrors=${streamErrors.length}`)
+  } catch (e) { record('QA-1-fatal', 'probe crashed', false, String(e).slice(0, 200)) }
+  await close()
+}
+
 // ═══════════════════ F-23 — atmos:// arbitrary file read ═══════════════════
 if (!ONLY || ONLY.includes('f23')) {
   const { cdp, close } = await launchAndConnect(T + '/music/sample.wav', 9603)
