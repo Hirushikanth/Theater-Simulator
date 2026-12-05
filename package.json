@@ -14,7 +14,9 @@
     "dist": "electron-vite build && electron-builder",
     "preview": "electron-vite preview",
     "postinstall": "electron-builder install-app-deps && node scripts/fix-electron-install.js",
-    "fix-electron": "node scripts/fix-electron-install.js --force"
+    "fix-electron": "node scripts/fix-electron-install.js --force",
+    "audit:prod": "npm audit --omit=dev --audit-level=high",
+    "audit:all": "npm audit"
   },
   "build": {
     "appId": "com.hirushikanth.atmos-visualizer",
@@ -82,16 +84,27 @@
   "dependencies": {
     "@ffprobe-installer/ffprobe": "^2.1.2",
     "ffmpeg-static": "^5.3.0",
-    "three": "^0.170.0"
+    "three": "^0.187.0"
   },
   "devDependencies": {
-    "@vitejs/plugin-react": "^5.2.0",
-    "electron": "^44.5.1",
-    "electron-builder": "^26.15.3",
-    "electron-vite": "^5.0.0",
-    "esbuild": "^0.25.12",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "vite": "^7.3.6"
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "esbuild": "^0.28.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vite": "^8.4.1"
+  },
+  "allowScripts": {
+    "@ffprobe-installer/darwin-arm64@5.0.1": true,
+    "@ffprobe-installer/darwin-x64@5.1.0": true,
+    "@ffprobe-installer/linux-arm64@5.2.0": true,
+    "@ffprobe-installer/linux-x64@5.2.0": true,
+    "@ffprobe-installer/win32-x64@5.1.0": true,
+    "electron-winstaller@5.4.0": true,
+    "esbuild@0.28.2": true,
+    "ffmpeg-static@5.3.0": true,
+    "fsevents@2.3.3": true
   }
 }
