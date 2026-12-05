@@ -273,6 +273,39 @@ if (!ONLY || ONLY.includes('g03')) {
   await close()
 }
 
+// ═══════════════════ G-04 — volume slider accessible name + focus ring ═══════
+if (!ONLY || ONLY.includes('g04')) {
+  const { cdp, close } = await launchAndConnect(T + '/music/sample.wav', 9606)
+  try {
+    await waitFor(cdp, x => x.info?.Codec && !x.loading, 30000)
+    const vol = await cdp.eval(`(() => {
+      const el = document.querySelector('.volume-slider')
+      if (!el) return null
+      return { label: el.getAttribute('aria-label'), valueText: el.getAttribute('aria-valuetext'), type: el.type, value: el.value }
+    })()`)
+    record('G04-a', 'volume slider has accessible name', vol?.label === 'Volume', `aria-label=${JSON.stringify(vol?.label)}`)
+    record('G04-b', 'volume slider exposes percentage value text', /^\d+%$/.test(vol?.valueText || ''), `aria-valuetext=${JSON.stringify(vol?.valueText)}`)
+
+    let focused = false
+    for (let i = 0; i < 30; i++) {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 })
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 })
+      await sleep(40)
+      focused = await cdp.eval("document.activeElement?.classList?.contains('volume-slider') || false")
+      if (focused) break
+    }
+    const ring = await cdp.eval(`(() => {
+      const el = document.querySelector('.volume-slider')
+      if (!el) return null
+      const s = getComputedStyle(el)
+      return { focusVisible: el.matches(':focus-visible'), width: s.outlineWidth, style: s.outlineStyle }
+    })()`)
+    record('G04-c', 'volume slider shows a focus ring', focused && !!ring?.focusVisible && parseFloat(ring?.width) >= 2,
+      `focused=${focused} ${JSON.stringify(ring)}`)
+  } catch (e) { record('G04-fatal', 'probe crashed', false, String(e).slice(0, 200)) }
+  await close()
+}
+
 // ═══════════════════ F-23 — atmos:// arbitrary file read ═══════════════════
 if (!ONLY || ONLY.includes('f23')) {
   const { cdp, close } = await launchAndConnect(T + '/music/sample.wav', 9603)

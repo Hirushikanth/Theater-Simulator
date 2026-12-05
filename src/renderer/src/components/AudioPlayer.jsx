@@ -161,6 +161,8 @@ export default function AudioPlayer({
             step="0.01"
             value={volume}
             onChange={handleVolumeInput}
+            aria-label="Volume"
+            aria-valuetext={`${Math.round(volume * 100)}%`}
           />
         </div>
       </div>
