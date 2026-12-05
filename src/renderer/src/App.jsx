@@ -94,6 +94,7 @@ export default function App() {
   const theaterViewRef    = useRef(null)  // imperative handle to TheaterScene — bypasses React
   const lastRawTimeRef    = useRef(0)     // smooth playhead sync baseline
   const lastSyncTimeRef   = useRef(0)     // high-res timestamp of the sync baseline
+  const seekTargetRef     = useRef(null)  // in-flight seek target, while element.seeking
   const smoothMotionRef   = useRef(smoothObjectMotion)
 
   // Track the active temp dirs so we don't delete them while playing!
@@ -112,16 +113,31 @@ export default function App() {
     const rawTime = audioEngine.getCurrentTime()
     const now = performance.now()
 
+    // A seek is asynchronous: the element keeps reporting the old position for
+    // a few frames. Hold the playhead on the requested target until the seek
+    // lands, otherwise the bar visibly snaps back and then forward.
+    let baseTime = rawTime
+    if (seekTargetRef.current !== null) {
+      if (audioEngine.audioEl?.seeking) {
+        baseTime = seekTargetRef.current
+      } else {
+        seekTargetRef.current = null
+      }
+    }
+
     // Align smooth time estimator when the audio playhead moves or seeks
-    if (rawTime !== lastRawTimeRef.current) {
-      lastRawTimeRef.current = rawTime
+    if (baseTime !== lastRawTimeRef.current) {
+      lastRawTimeRef.current = baseTime
       lastSyncTimeRef.current = now
     }
 
     const elapsed = (now - lastSyncTimeRef.current) / 1000
-    // Smoothly estimate current time, limiting the maximum single interpolation step to 100ms
-    // to handle audio pauses, stalls, or browser buffering gracefully.
-    const time = Math.min(rawTime + Math.min(elapsed, 0.1), audioEngine.duration || 99999)
+    // Smoothly estimate current time, limiting the maximum single interpolation
+    // step so a stalled media element does not run the playhead away. The cap
+    // must stay above the media clock's update interval (some decoders only
+    // report currentTime a few times per second), otherwise the bar freezes
+    // between updates.
+    const time = Math.min(baseTime + Math.min(elapsed, 0.25), audioEngine.duration || 99999)
 
     if (metadataParserRef.current) {
       const objs = metadataParserRef.current.getObjectsAtTime(time, smoothMotionRef.current)
@@ -204,6 +220,7 @@ export default function App() {
       cancelAnimationFrame(rafRef.current)
       rafRef.current = null
     }
+    seekTargetRef.current = null
     vuMeterEngine.stop()
     audioEngine.stop()
     audioEngine.cleanupGraph()
@@ -843,6 +860,7 @@ export default function App() {
     audioEngine.stop()
     setIsPlaying(false)
     setCurrentTime(0)
+    seekTargetRef.current = null
     vuMeterEngine.stop()
     lastObjectsRef.current = []
     setObjects([])
@@ -880,6 +898,7 @@ export default function App() {
   }, [])
 
   const handleSeek = useCallback((time) => {
+    seekTargetRef.current = time
     audioEngine.seek(time)
     setCurrentTime(time)
     lastRawTimeRef.current = time

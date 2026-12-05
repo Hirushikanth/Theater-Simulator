@@ -415,6 +415,170 @@ if (!ONLY || ONLY.includes('qa1')) {
   await close()
 }
 
+// ═══════════════════ SEEK — scrubber keeps following playback ═══════════════
+if (!ONLY || ONLY.includes('seek')) {
+  const { cdp, close } = await launchAndConnect(T + '/music/sample.wav', 9611)
+  try {
+    await waitFor(cdp, x => x.info?.Codec && !x.loading, 30000)
+    await cdp.eval("document.querySelector('.player-btn-play')?.click()")
+    await sleep(1200)
+    const rect = await cdp.eval(`(() => {
+      const r = document.querySelector('.player-progress-track').getBoundingClientRect()
+      return { x: r.left, y: r.top + r.height / 2, w: r.width }
+    })()`)
+    const at = (ratio) => ({ x: Math.round(rect.x + rect.w * ratio), y: Math.round(rect.y) })
+    const read = () => cdp.eval(`(() => {
+      const f = document.querySelector('.player-progress-fill')
+      const t = document.querySelector('.player-time-row span')
+      return { fill: parseFloat(f?.style.width || '0'), time: t?.textContent || '' }
+    })()`)
+
+    // Drag to 40% and release.
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at(0.2), button: 'left', buttons: 1, clickCount: 1 })
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at(0.4), button: 'left', buttons: 1 })
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at(0.4), button: 'left', buttons: 0, clickCount: 1 })
+    await sleep(700)
+    const afterSeek = await read()
+    record('SEEK-a', 'drag seeks to the release position', afterSeek.fill > 30 && afterSeek.fill < 50,
+      `fill=${afterSeek.fill.toFixed(1)}% time=${afterSeek.time}`)
+
+    // Hover at 80% without pressing: playback must keep driving the fill.
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at(0.8), button: 'none', buttons: 0 })
+    await sleep(800)
+    const hover = await read()
+    record('SEEK-b', 'hover does not freeze the fill at the cursor', hover.fill < 75,
+      `fill=${hover.fill.toFixed(1)}% time=${hover.time}`)
+
+    // The playhead must keep advancing while the pointer sits on the track.
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at(0.6), button: 'none', buttons: 0 })
+    const t1 = await read()
+    await sleep(1500)
+    const t2 = await read()
+    record('SEEK-c', 'time advances while hovering the track', t1.time !== t2.time,
+      `${t1.time} → ${t2.time} fill=${t2.fill.toFixed(1)}%`)
+
+    // Sample the fill at 50 ms to catch sawtooth stalls between media clock
+    // updates (the reported "sometimes it stops updating").
+    const samples = await cdp.eval(`(async () => {
+      const el = document.querySelector('.player-progress-fill')
+      const out = []
+      for (let i = 0; i < 40; i++) {
+        out.push(parseFloat(el?.style.width || '0'))
+        await new Promise(r => setTimeout(r, 50))
+      }
+      return out
+    })()`, true)
+    let longestRun = 1
+    let run = 1
+    for (let i = 1; i < (samples || []).length; i++) {
+      if (samples[i] === samples[i - 1]) run++
+      else run = 1
+      longestRun = Math.max(longestRun, run)
+    }
+    record('SEEK-e', 'fill keeps moving between media clock updates', longestRun * 50 <= 150,
+      `longest static run=${longestRun * 50}ms over ${(samples || []).length * 50}ms`)
+
+    // Rewind while playing: the bar must not flash back to the pre-seek clock
+    // while the element is still applying the seek.
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at(0.2), button: 'left', buttons: 1, clickCount: 1 })
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at(0.2), button: 'left', buttons: 0, clickCount: 1 })
+    const rewindSamples = await cdp.eval(`(async () => {
+      const el = document.querySelector('.player-progress-fill')
+      const out = []
+      for (let i = 0; i < 20; i++) {
+        out.push(parseFloat(el?.style.width || '0'))
+        await new Promise(r => setTimeout(r, 30))
+      }
+      return out
+    })()`, true)
+    const maxAfterRewind = Math.max(0, ...(rewindSamples || []))
+    record('SEEK-f', 'rewind does not snap back to the old position', maxAfterRewind < 30,
+      `max fill after rewind=${maxAfterRewind.toFixed(1)}%`)
+
+    // Clicking the track should focus it so arrow-key seeking works.
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at(0.3), button: 'left', buttons: 1, clickCount: 1 })
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at(0.3), button: 'left', buttons: 0, clickCount: 1 })
+    await sleep(300)
+    const focused = await cdp.eval("document.activeElement?.classList?.contains('player-progress-track') || false")
+    record('SEEK-g', 'click focuses the scrubber', focused, `focused=${focused}`)
+    const beforeArrow = await read()
+    await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 })
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 })
+    await sleep(400)
+    const afterArrow = await read()
+    record('SEEK-h', 'arrow key seeks forward', afterArrow.fill > beforeArrow.fill + 10,
+      `${beforeArrow.fill.toFixed(1)}% → ${afterArrow.fill.toFixed(1)}% time=${afterArrow.time}`)
+
+    // A drag that loses focus can miss pointerup. The bar must not stay locked
+    // to the cursor afterwards (the reported "hover freezes the seek bar").
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at(0.2), button: 'left', buttons: 1, clickCount: 1 })
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at(0.7), button: 'left', buttons: 1 })
+    await cdp.eval("window.dispatchEvent(new Event('blur'))")
+    await sleep(400)
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at(0.9), button: 'none', buttons: 0 })
+    await sleep(700)
+    const recovered = await read()
+    record('SEEK-d', 'lost pointerup does not lock the fill to the cursor', recovered.fill < 85,
+      `fill=${recovered.fill.toFixed(1)}% time=${recovered.time}`)
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at(0.9), button: 'left', buttons: 0, clickCount: 1 })
+    await cdp.screenshot(join(OUT, 'shots', 'seek-hover.png'))
+  } catch (e) { record('SEEK-fatal', 'probe crashed', false, String(e).slice(0, 200)) }
+  await close()
+}
+
+// ═══════════════════ SEEK-LONG — long file + paused seek ═══════════════════
+if (!ONLY || ONLY.includes('seeklong')) {
+  const { cdp, close } = await launchAndConnect(T + '/music/sample2.mp3', 9612)
+  try {
+    await waitFor(cdp, x => x.info?.Codec && !x.loading, 30000)
+    const rect = await cdp.eval(`(() => {
+      const r = document.querySelector('.player-progress-track').getBoundingClientRect()
+      return { x: r.left, y: r.top + r.height / 2, w: r.width }
+    })()`)
+    const at = (ratio) => ({ x: Math.round(rect.x + rect.w * ratio), y: Math.round(rect.y) })
+    const read = () => cdp.eval(`(() => {
+      const f = document.querySelector('.player-progress-fill')
+      const spans = [...document.querySelectorAll('.player-time-row span')].map(s => s.textContent)
+      return { fill: parseFloat(f?.style.width || '0'), times: spans }
+    })()`)
+
+    // Seek while paused.
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at(0.5), button: 'left', buttons: 1, clickCount: 1 })
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at(0.5), button: 'left', buttons: 0, clickCount: 1 })
+    await sleep(500)
+    const pausedSeek = await read()
+    record('SEEK-long-a', 'click seeks while paused', pausedSeek.fill > 45 && pausedSeek.fill < 55,
+      `fill=${pausedSeek.fill.toFixed(1)}% times=${JSON.stringify(pausedSeek.times)}`)
+
+    // Play from the paused seek and confirm the fill advances from there.
+    await cdp.eval("document.querySelector('.player-btn-play')?.click()")
+    await sleep(1500)
+    const playing = await read()
+    record('SEEK-long-b', 'playback resumes from the seeked position', playing.fill > pausedSeek.fill,
+      `${pausedSeek.fill.toFixed(1)}% → ${playing.fill.toFixed(1)}% times=${JSON.stringify(playing.times)}`)
+
+    const samples = await cdp.eval(`(async () => {
+      const el = document.querySelector('.player-progress-fill')
+      const out = []
+      for (let i = 0; i < 40; i++) {
+        out.push(parseFloat(el?.style.width || '0'))
+        await new Promise(r => setTimeout(r, 50))
+      }
+      return out
+    })()`, true)
+    let longestRun = 1
+    let run = 1
+    for (let i = 1; i < (samples || []).length; i++) {
+      if (samples[i] === samples[i - 1]) run++
+      else run = 1
+      longestRun = Math.max(longestRun, run)
+    }
+    record('SEEK-long-c', 'long file fill keeps moving', longestRun * 50 <= 150,
+      `longest static run=${longestRun * 50}ms over ${(samples || []).length * 50}ms`)
+  } catch (e) { record('SEEK-long-fatal', 'probe crashed', false, String(e).slice(0, 200)) }
+  await close()
+}
+
 // ═══════════════════ F-23 — atmos:// arbitrary file read ═══════════════════
 if (!ONLY || ONLY.includes('f23')) {
   const { cdp, close } = await launchAndConnect(T + '/music/sample.wav', 9603)

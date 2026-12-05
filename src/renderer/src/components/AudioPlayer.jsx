@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { formatTime } from '../utils/helpers'
 
 export default function AudioPlayer({
@@ -9,6 +9,8 @@ export default function AudioPlayer({
   // are throttled and then committed on release so a long decode is not
   // re-seeked on every mouse move.
   const [dragRatio, setDragRatio] = useState(null)
+  const draggingRef = useRef(false)
+  const dragPointerIdRef = useRef(null)
   const dragRatioRef = useRef(null)
   const trackRef = useRef(null)
   const lastSeekAtRef = useRef(0)
@@ -34,17 +36,22 @@ export default function AudioPlayer({
   const handlePointerDown = useCallback((e) => {
     if (safeDuration <= 0) return
     if (typeof e.button === 'number' && e.button !== 0) return
+    if (draggingRef.current) return
     const ratio = ratioFromClientX(e.clientX)
+    draggingRef.current = true
+    dragPointerIdRef.current = e.pointerId
     dragRatioRef.current = ratio
     setDragRatio(ratio)
     lastSeekAtRef.current = performance.now()
     seekToRatio(ratio)
     try { e.currentTarget.setPointerCapture(e.pointerId) } catch {}
-    e.preventDefault()
+    // No preventDefault: the track is focusable, and clicking it should move
+    // focus there so the arrow-key seek path works immediately.
   }, [ratioFromClientX, seekToRatio])
 
   const handlePointerMove = useCallback((e) => {
-    if (dragRatioRef.current === null) return
+    if (!draggingRef.current) return
+    if (dragPointerIdRef.current !== null && e.pointerId !== dragPointerIdRef.current) return
     const ratio = ratioFromClientX(e.clientX)
     // Update the live ref synchronously so a fast move+release in the same
     // tick still commits the release position, not the press position.
@@ -57,14 +64,36 @@ export default function AudioPlayer({
     }
   }, [ratioFromClientX, seekToRatio])
 
-  const endDrag = useCallback((e) => {
+  // Commit once, from whichever signal arrives first. Clears the local preview
+  // so the fill goes back to following playback.
+  const commitDrag = useCallback(() => {
+    if (!draggingRef.current) return
     const ratio = dragRatioRef.current
-    if (ratio === null) return
-    seekToRatio(ratio)
+    draggingRef.current = false
+    dragPointerIdRef.current = null
     dragRatioRef.current = null
     setDragRatio(null)
-    try { e.currentTarget.releasePointerCapture(e.pointerId) } catch {}
+    if (ratio !== null) seekToRatio(ratio)
   }, [seekToRatio])
+
+  const handlePointerUp = useCallback((e) => {
+    commitDrag()
+    try { e.currentTarget.releasePointerCapture(e.pointerId) } catch {}
+  }, [commitDrag])
+
+  // A pointerup can be missed when the window loses focus mid-drag or the
+  // button is released outside the app. Without this safety net the preview
+  // ratio stays latched and the bar follows the cursor instead of playback.
+  useEffect(() => {
+    window.addEventListener('pointerup', commitDrag)
+    window.addEventListener('pointercancel', commitDrag)
+    window.addEventListener('blur', commitDrag)
+    return () => {
+      window.removeEventListener('pointerup', commitDrag)
+      window.removeEventListener('pointercancel', commitDrag)
+      window.removeEventListener('blur', commitDrag)
+    }
+  }, [commitDrag])
 
   const handleKeyDown = useCallback((e) => {
     if (safeDuration <= 0) return
@@ -120,8 +149,9 @@ export default function AudioPlayer({
           aria-valuetext={`${formatTime(currentTime)} of ${formatTime(duration)}`}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
-          onPointerUp={endDrag}
-          onPointerCancel={endDrag}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onLostPointerCapture={handlePointerUp}
           onKeyDown={handleKeyDown}
           style={{ cursor: safeDuration > 0 ? 'pointer' : 'default', userSelect: 'none' }}
         >
