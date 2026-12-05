@@ -10,6 +10,26 @@
 
 import { CHANNEL_LAYOUTS } from '../utils/constants'
 
+// Per-role gain when folding a bed onto the stereo output. Kept close to the
+// original mix so the local render does not change character.
+const STEREO_GAINS = {
+  FL: [0.7, 0],
+  FR: [0, 0.7],
+  C: [0.5, 0.5],
+  LFE: [0, 0],
+  SL: [0.4, 0],
+  SR: [0, 0.4],
+  SBL: [0.4, 0],
+  SBR: [0, 0.4],
+  BC: [0.3, 0.3],
+  TFL: [0.25, 0],
+  TFR: [0, 0.25],
+  TRL: [0.25, 0],
+  TRR: [0, 0.25],
+  TBL: [0.25, 0],
+  TBR: [0, 0.25]
+}
+
 export class AudioEngine {
   constructor() {
     this.ctx = null
@@ -206,79 +226,41 @@ export class AudioEngine {
       this.gainNodes.set(speakerId, gainNode)
     }
 
-    // Downmix merger for local speakers
-    const merger = this.ctx.createChannelMerger(Math.min(this.channelCount, 2))
+    // Downmix merger for local speakers. Every source channel is routed by
+    // role, and every connection is bounds-checked against the real channel
+    // count — hard-coded indices crashed 5ch/7ch/9ch sources with
+    // "output index N exceeds number of outputs".
+    const outputChannels = Math.min(this.channelCount, 2)
+    const merger = this.ctx.createChannelMerger(outputChannels)
 
-    if (this.channelCount === 1) {
-      // Mono has no stereo pair — route the single (center) channel straight
-      // through. Without this the >=2 wiring gate below connects nothing and
-      // mono files play silent.
-      const monoGain = this.ctx.createGain()
-      monoGain.gain.value = 1.0
-      this.splitter.connect(monoGain, 0)
-      monoGain.connect(merger, 0, 0)
-    }
+    for (let ch = 0; ch < this.channelCount; ch++) {
+      const role = channelMap[ch] || `CH${ch}`
+      const weights = STEREO_GAINS[role]
+        // Unknown/generic channels alternate left/right so the file is still
+        // audible instead of silently dropped.
+        ? STEREO_GAINS[role]
+        : (ch % 2 === 0 ? [0.35, 0] : [0, 0.35])
 
-    if (this.channelCount >= 2) {
-      const leftGain = this.ctx.createGain()
-      const rightGain = this.ctx.createGain()
-      leftGain.gain.value = 0.7
-      rightGain.gain.value = 0.7
-
-      this.splitter.connect(leftGain, 0)
-      this.splitter.connect(rightGain, 1)
-
-      if (this.channelCount > 2) {
-        const centerL = this.ctx.createGain()
-        const centerR = this.ctx.createGain()
-        centerL.gain.value = 0.5
-        centerR.gain.value = 0.5
-        this.splitter.connect(centerL, 2)
-        this.splitter.connect(centerR, 2)
-        centerL.connect(merger, 0, 0)
-        centerR.connect(merger, 0, 1)
+      if (outputChannels === 1) {
+        const monoGain = this.ctx.createGain()
+        monoGain.gain.value = weights[0] + weights[1]
+        this.splitter.connect(monoGain, ch)
+        monoGain.connect(merger, 0, 0)
+        continue
       }
 
-      if (this.channelCount > 4) {
-        const slGain = this.ctx.createGain()
-        const srGain = this.ctx.createGain()
-        slGain.gain.value = 0.4
-        srGain.gain.value = 0.4
-        this.splitter.connect(slGain, 4)
-        this.splitter.connect(srGain, 5)
-        slGain.connect(merger, 0, 0)
-        srGain.connect(merger, 0, 1)
+      if (weights[0] > 0) {
+        const leftGain = this.ctx.createGain()
+        leftGain.gain.value = weights[0]
+        this.splitter.connect(leftGain, ch)
+        leftGain.connect(merger, 0, 0)
       }
-
-      if (this.channelCount > 6) {
-        const sblGain = this.ctx.createGain()
-        const sbrGain = this.ctx.createGain()
-        sblGain.gain.value = 0.4
-        sbrGain.gain.value = 0.4
-        this.splitter.connect(sblGain, 6)
-        this.splitter.connect(sbrGain, 7)
-        sblGain.connect(merger, 0, 0)
-        sbrGain.connect(merger, 0, 1)
+      if (weights[1] > 0) {
+        const rightGain = this.ctx.createGain()
+        rightGain.gain.value = weights[1]
+        this.splitter.connect(rightGain, ch)
+        rightGain.connect(merger, 0, 1)
       }
-
-      if (this.channelCount > 8) {
-        const heightLGain = this.ctx.createGain()
-        const heightRGain = this.ctx.createGain()
-        heightLGain.gain.value = 0.25
-        heightRGain.gain.value = 0.25
-        
-        this.splitter.connect(heightLGain, 8)
-        if (this.channelCount > 10) this.splitter.connect(heightLGain, 10)
-        
-        this.splitter.connect(heightRGain, 9)
-        if (this.channelCount > 11) this.splitter.connect(heightRGain, 11)
-
-        heightLGain.connect(merger, 0, 0)
-        heightRGain.connect(merger, 0, 1)
-      }
-
-      leftGain.connect(merger, 0, 0)
-      rightGain.connect(merger, 0, 1)
     }
 
     merger.connect(this.masterGain)
@@ -293,9 +275,14 @@ export class AudioEngine {
       4: ['FL', 'FR', 'SL', 'SR'],
       5: ['FL', 'FR', 'C', 'SL', 'SR'],
       6: ['FL', 'FR', 'C', 'LFE', 'SL', 'SR'],
+      // 6.1 (7ch): the back centre replaces the rear pair.
+      7: ['FL', 'FR', 'C', 'LFE', 'BC', 'SL', 'SR'],
       8: ['FL', 'FR', 'C', 'LFE', 'SL', 'SR', 'SBL', 'SBR'],
+      // 7.1.2 (10ch)
+      10: ['FL', 'FR', 'C', 'LFE', 'SL', 'SR', 'SBL', 'SBR', 'TFL', 'TFR'],
       12: ['FL', 'FR', 'C', 'LFE', 'SL', 'SR', 'SBL', 'SBR', 'TFL', 'TFR', 'TRL', 'TRR']
     }
+
     // 8 channels is ambiguous: 7.1 vs 5.1.2 — disambiguate via the ffprobe
     // channel_layout string when available (defaults to 7.1, preserving
     // previous behavior when no layout was captured).
@@ -303,7 +290,7 @@ export class AudioEngine {
       return CHANNEL_LAYOUTS['5.1.2'] || layouts[8]
     }
     if (layouts[this.channelCount]) return layouts[this.channelCount]
-    // Unknown count (e.g. 7ch 6.1/7.0 variants, 10ch, 16ch): generic per-index
+    // Unknown count (e.g. 7ch 6.1/7.0 variants, 9ch, 16ch): generic per-index
     // keys so no phantom SBL/SBR-style meters appear. The selected output
     // layout still renders, and object-driven VBAP remains unaffected.
     return Array.from({ length: this.channelCount }, (_, ch) => `CH${ch}`)

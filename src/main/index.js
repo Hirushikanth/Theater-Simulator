@@ -4,6 +4,7 @@ import { existsSync } from 'fs'
 import { pathToFileURL } from 'url'
 import { setupIpcHandlers } from './ipc-handlers'
 import { cleanupAllTempDirs } from './ffmpeg-bridge'
+import { OPENABLE_EXTENSIONS } from './supported-formats'
 
 // Must be registered before app is ready
 protocol.registerSchemesAsPrivileged([
@@ -22,14 +23,10 @@ protocol.registerSchemesAsPrivileged([
 
 let mainWindow = null
 
-// Extensions the app can open (mirrors the Open dialog filter + raw TrueHD).
-const OPENABLE_EXTS = [
-  'mkv', 'mka', 'webm', 'weba',
-  'mp4', 'mov', 'qt', 'm4a', 'm4v', 'm4b',
-  'ac3', 'eac3', 'ec3', 'thd', 'truehd', 'mlp',
-  'wav', 'laf', 'atmos',
-  'ogg', 'oga', 'opus', 'flac', 'mp3', 'aac'
-]
+// Extensions accepted for OS-open / CLI arguments. The Open dialog uses the
+// same shared list, and drag & drop bypasses it entirely (ffprobe decides from
+// content). See supported-formats.js.
+const OPENABLE_EXTS = OPENABLE_EXTENSIONS
 
 let pendingOpenPath = null
 

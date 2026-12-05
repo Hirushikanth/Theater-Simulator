@@ -545,73 +545,88 @@ export default function App() {
     // Step 2: Determine codec pipeline
     const isTrueHD = audioStream.isTrueHD
     const isEAC3 = audioStream.isEAC3 || audioStream.isAC3
-    // All WAV files are candidates for ADM — the axml chunk check is cheap
-    const isADM = ext === '.wav'
+    // WAV and the broadcast-WAV family can carry ADM XML — the axml chunk
+    // check is cheap. The extension only routes metadata, never the decoder.
+    const isWav = ['.wav', '.bwf', '.bw64', '.rf64', '.w64'].includes(ext)
+    const isADM = isWav
 
-    // Step 3: Decode audio for playback
+    const decodeOptions = {
+      streamIndex: audioStream.index,
+      channels: Math.min(audioStream.channels || 8, 8),
+      sampleRate: audioStream.sampleRate || 48000,
+      sourceChannels: audioStream.channels || 8
+    }
+
+    // Step 3: TrueHD object metadata via truehdd. Audio is still decoded by
+    // FFmpeg in Step 3b (truehdd's multi-channel CAF has no playable layout).
     let audioUrl = null
 
     if (isTrueHD && professionalDecoder) {
-      // TrueHD: truehdd for metadata, FFmpeg fallback in Step 3b for audio
       audioUrl = await decodeTrueHDFull(ctx, filePath, audioStream)
       if (!isCurrent()) return
-    } else if (!isADM) {
-      // Non-ADM formats: FFmpeg standard decode (8ch cap for browser compat)
-      // ADM .wav files are handled in Step 3b via extractWavChannels (no FFmpeg ch limit)
-      const decodeResult = await window.atmosAPI.decodeAudio(filePath, {
-        streamIndex: audioStream.index,
-        channels: Math.min(audioStream.channels || 8, 8),
-        sampleRate: audioStream.sampleRate || 48000,
-        sourceChannels: audioStream.channels || 8
-      })
-      if (decodeResult?.outputDir) trackTempDir(ctx, decodeResult.outputDir)
-      if (!isCurrent()) return
-      if (decodeResult.error) throw new Error(decodeResult.error)
-
-      const safePath = decodeResult.outputPath.replace(/\\/g, '/')
-      audioUrl = `atmos://stream/?path=${encodeURIComponent(safePath)}`
     }
 
-    // Step 3b: No audio URL yet — decode for playback
-    // ADM BWF WAV: use direct binary channel extraction (bypasses FFmpeg 64ch pan limit)
-    // All other formats: FFmpeg decode
+    // Step 3b: Decode audio for playback.
+    // High-channel PCM WAV (ADM masters) uses the binary extractor because
+    // FFmpeg's pan filter tops out at 64 channels. Everything else — including
+    // float/ADPCM/A-law WAV variants — goes through FFmpeg, which is the only
+    // path that can decode those formats.
+    let decodedDuration = 0
+
     if (!audioUrl) {
       let decodeResult
+      // The binary extractor only understands integer PCM. Float (FLT/DBL)
+      // WAVs must go through FFmpeg, otherwise the samples are relabelled as
+      // integer PCM and play as noise.
+      const integerPcm = !audioStream.sampleFmt || /^(u8|s16|s32)$/i.test(audioStream.sampleFmt)
+      const highChannelPcmWav =
+        isWav && audioStream.isPCM && integerPcm && (audioStream.channels || 0) > 8
 
-      if (isADM) {
-        // Direct binary extraction — works for 92, 118, any channel count
+      if (highChannelPcmWav) {
         decodeResult = await window.atmosAPI.extractWavChannels(filePath, { outChannels: 8 })
+        if (decodeResult?.outputDir) trackTempDir(ctx, decodeResult.outputDir)
+        if (!isCurrent()) return
+
+        if (decodeResult?.error) {
+          console.warn('[wav] binary extraction failed, falling back to FFmpeg:', decodeResult.error)
+          decodeResult = await window.atmosAPI.decodeAudio(filePath, decodeOptions)
+          if (decodeResult?.outputDir) trackTempDir(ctx, decodeResult.outputDir)
+          if (!isCurrent()) return
+        }
       } else {
-        decodeResult = await window.atmosAPI.decodeAudio(filePath, {
-          streamIndex: audioStream.index,
-          channels: Math.min(audioStream.channels || 8, 8),
-          sampleRate: audioStream.sampleRate || 48000,
-          sourceChannels: audioStream.channels || 8
-        })
+        decodeResult = await window.atmosAPI.decodeAudio(filePath, decodeOptions)
+        if (decodeResult?.outputDir) trackTempDir(ctx, decodeResult.outputDir)
+        if (!isCurrent()) return
       }
 
-      if (decodeResult?.outputDir) trackTempDir(ctx, decodeResult.outputDir)
-      if (!isCurrent()) return
-
       if (decodeResult && !decodeResult.error) {
+        decodedDuration = decodeResult.duration || 0
         const safePath = decodeResult.outputPath.replace(/\\/g, '/')
         audioUrl = `atmos://stream/?path=${encodeURIComponent(safePath)}`
+      } else if (decodeResult?.error) {
+        throw new Error(decodeResult.error)
       }
     }
 
-    // Step 4: Load audio into engine
-    // Always seed duration from ffprobe — will be overridden once audio canplay fires
-    setDuration(audioStream.duration || 0)
+    // Step 4: Load audio into engine. Prefer the container duration, then the
+    // duration measured from the decoded file (raw .thd/.mlp report none).
+    const playbackDuration = audioStream.duration || decodedDuration || 0
+    setDuration(playbackDuration)
+    if (!audioStream.duration && playbackDuration) {
+      // Raw bitstreams have no container duration; show the decoded length in
+      // Stream Info too instead of "N/A".
+      setFileInfo((prev) => (prev && !prev.duration ? { ...prev, duration: playbackDuration } : prev))
+    }
 
     if (audioUrl) {
       const loadResult = await audioEngine.loadAudio(
         audioUrl,
         Math.min(audioStream.channels || 8, 8),
-        audioStream.duration,
+        playbackDuration,
         audioStream.channelLayout || ''
       )
       if (!isCurrent()) return
-      setDuration(loadResult.duration)
+      setDuration(loadResult.duration || playbackDuration)
       audioEngine.setVolume(volume)
     }
 

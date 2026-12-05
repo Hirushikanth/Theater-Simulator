@@ -1,4 +1,5 @@
 import { spawn, execFile } from 'child_process'
+import { mkdirSync } from 'fs'
 import { join, extname } from 'path'
 import { app } from 'electron'
 import { tmpdir } from 'os'
@@ -22,7 +23,7 @@ export async function analyzeFile(filePath) {
       '-print_format', 'json',
       '-show_format',
       '-show_streams',
-      '-show_entries', 'stream=index,codec_name,codec_long_name,codec_tag_string,codec_type,channels,channel_layout,sample_rate,bit_rate,duration,profile,tags',
+      '-show_entries', 'stream=index,codec_name,codec_long_name,codec_tag_string,codec_type,channels,channel_layout,sample_rate,sample_fmt,bits_per_raw_sample,bit_rate,duration,profile,tags',
       filePath
     ]
     execFile(ffprobePath, args, { maxBuffer: 1024 * 1024 * 10 }, (err, stdout, stderr) => {
@@ -47,6 +48,8 @@ export async function analyzeFile(filePath) {
             channels: s.channels,
             channelLayout: s.channel_layout || '',
             sampleRate: parseInt(s.sample_rate) || 48000,
+            sampleFmt: s.sample_fmt || '',
+            bitsPerSample: parseInt(s.bits_per_raw_sample) || 0,
             bitRate: parseInt(s.bit_rate) || 0,
             duration: parseFloat(s.duration) || parseFloat(info.format?.duration) || 0,
             isAtmos: detectAtmos(s),
@@ -87,12 +90,44 @@ export function detectAtmos(stream) {
 }
 
 /**
+ * Read the duration of a produced file with ffprobe. Raw bitstreams (e.g.
+ * `.thd`/`.mlp`) report no duration themselves, but the decoded WAV they
+ * produce does — that value is what the seek bar needs.
+ */
+export function probeDuration(filePath) {
+  return new Promise((resolve) => {
+    const args = [
+      '-v', 'quiet',
+      '-print_format', 'json',
+      '-show_entries', 'format=duration:stream=duration',
+      '-select_streams', 'a:0',
+      filePath
+    ]
+    execFile(ffprobePath, args, { maxBuffer: 1024 * 1024 }, (err, stdout) => {
+      if (err) return resolve(0)
+      try {
+        const info = JSON.parse(stdout)
+        resolve(
+          parseFloat(info.format?.duration) ||
+          parseFloat(info.streams?.[0]?.duration) ||
+          0
+        )
+      } catch {
+        resolve(0)
+      }
+    })
+  })
+}
+
+/**
  * Decode audio to multi-channel PCM WAV using FFmpeg.
  *
  * For high-channel-count sources (ADM BWF, DAMF .atmos, TrueHD CAF) with
  * non-standard layouts, FFmpeg's automatic channel rematrix (SWR) fails with
- * "Input channel layout X is invalid or unsupported". In that case we use
- * -map_channel to explicitly pick channels by index, bypassing SWR.
+ * "Input channel layout X is invalid or unsupported". In that case we select
+ * channels by index with a `pan` filter, which bypasses SWR's rematrix.
+ * (`-map_channel` did this too, but FFmpeg 8 removed it — since this app
+ * prefers the newest working FFmpeg on the machine, it must not rely on it.)
  */
 export function decodeAudio(inputPath, options = {}) {
   const {
@@ -108,83 +143,57 @@ export function decodeAudio(inputPath, options = {}) {
   // How many output channels we want (never more than 8 for browser compat)
   const outChannels = Math.min(channels, 8)
 
-  // If source has more channels than we want (or we know it's non-standard),
-  // use explicit -map_channel to pick channels 0..outChannels-1 by index.
-  // This bypasses SWR's rematrix entirely.
+  // Explicit channel-by-index selection (first N channels, no rematrix).
+  const panExpr = `pan=${outChannels}c|${Array.from({ length: outChannels }, (_, ch) => `c${ch}=c${ch}`).join('|')}`
+  const explicitArgs = [
+    '-filter_complex', `[0:${streamIndex}]${panExpr}[out]`,
+    '-map', '[out]',
+    '-c:a', 'pcm_s16le',
+    '-ar', String(sampleRate)
+  ]
+  // Standard path — FFmpeg handles the downmix (works for ≤8ch sources).
+  const standardArgs = [
+    '-map', `0:${streamIndex}`,
+    '-c:a', 'pcm_s16le',
+    '-ac', String(outChannels),
+    '-ar', String(sampleRate)
+  ]
+
   const needsExplicitMap = sourceChannels !== null && sourceChannels > outChannels
+  // High-channel sources try index selection first; everything else prefers
+  // the normal downmix and only falls back to index selection.
+  const attempts = needsExplicitMap
+    ? [['explicit channel selection', explicitArgs], ['standard downmix', standardArgs]]
+    : [['standard downmix', standardArgs], ['explicit channel selection', explicitArgs]]
 
-  return new Promise((resolve, reject) => {
-    const { mkdirSync } = require('fs')
-    mkdirSync(outputDir, { recursive: true })
-
-    let args
-    if (needsExplicitMap) {
-      // Explicit channel-by-index selection — works for any channel count
-      const mapArgs = []
-      for (let ch = 0; ch < outChannels; ch++) {
-        mapArgs.push('-map_channel', `0.${streamIndex}.${ch}`)
-      }
-      args = [
-        '-y',
-        '-i', inputPath,
-        ...mapArgs,
-        '-c:a', 'pcm_s16le',
-        '-ar', String(sampleRate),
-        outputPath
-      ]
-    } else {
-      // Standard path — FFmpeg handles the downmix (works for ≤8ch sources)
-      args = [
-        '-y',
-        '-i', inputPath,
-        '-map', `0:${streamIndex}`,
-        '-c:a', 'pcm_s16le',
-        '-ac', String(outChannels),
-        '-ar', String(sampleRate),
-        outputPath
-      ]
-    }
-
-    const proc = spawn(ffmpegPath, args)
+  const runAttempt = (args) => new Promise((resolve, reject) => {
+    const proc = spawn(ffmpegPath, ['-y', '-i', inputPath, ...args, outputPath])
     let stderr = ''
-
     proc.stderr.on('data', (data) => { stderr += data.toString() })
     proc.on('close', (code) => {
-      if (code === 0) {
-        resolve({ outputPath, outputDir, channelCount: outChannels })
-      } else {
-        // Retry with explicit map_channel if standard path failed on high-ch source
-        if (!needsExplicitMap && stderr.includes('channel')) {
-          console.warn('[ffmpeg] Standard decode failed, retrying with explicit channel map...')
-          const mapArgs = []
-          for (let ch = 0; ch < outChannels; ch++) {
-            mapArgs.push('-map_channel', `0.${streamIndex}.${ch}`)
-          }
-          const retryArgs = [
-            '-y', '-i', inputPath,
-            ...mapArgs,
-            '-c:a', 'pcm_s16le',
-            '-ar', String(sampleRate),
-            outputPath
-          ]
-          const retryProc = spawn(ffmpegPath, retryArgs)
-          let retryStderr = ''
-          retryProc.stderr.on('data', (d) => { retryStderr += d.toString() })
-          retryProc.on('close', (retryCode) => {
-            if (retryCode === 0) {
-              resolve({ outputPath, outputDir, channelCount: outChannels })
-            } else {
-              reject(new Error(`FFmpeg decode failed (code ${retryCode}): ${retryStderr.slice(-500)}`))
-            }
-          })
-          retryProc.on('error', (err) => reject(err))
-        } else {
-          reject(new Error(`FFmpeg decode failed (code ${code}): ${stderr.slice(-500)}`))
-        }
-      }
+      if (code === 0) resolve()
+      else reject(new Error(`FFmpeg decode failed (code ${code}): ${stderr.slice(-500)}`))
     })
-    proc.on('error', (err) => reject(err))
+    proc.on('error', reject)
   })
+
+  return (async () => {
+    mkdirSync(outputDir, { recursive: true })
+
+    let lastError = null
+    for (const [label, args] of attempts) {
+      try {
+        await runAttempt(args)
+        const duration = await probeDuration(outputPath)
+        return { outputPath, outputDir, channelCount: outChannels, duration }
+      } catch (err) {
+        lastError = err
+        console.warn(`[ffmpeg] ${label} failed:`, err.message.slice(0, 200))
+      }
+    }
+
+    throw lastError || new Error('FFmpeg decode failed')
+  })()
 }
 
 /**
