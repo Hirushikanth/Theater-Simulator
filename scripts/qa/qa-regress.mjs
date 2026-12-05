@@ -194,13 +194,26 @@ if (!ONLY || ONLY.includes('e01')) {
       await cdp.screenshot(join(OUT, 'shots', 'e01-3-after-off-picked.png'))
 
       // toggle back ON → pick TrueHD → professional again
-      await cdp.eval("document.querySelector('.settings-trigger')?.click()")
-      await sleep(250)
-      await cdp.eval(`document.querySelectorAll('.toggle-input')[${proIdx}].click()`, false)
-      await sleep(200)
-      const on = await resolvePickerToTruehd(cdp)
-      record('E01-c', 'toggle ON decodes professional again', on?.state?.info?.Metadata === 'DAMF (TrueHD Decoded)',
-        `metadata="${on?.state?.info?.Metadata}"`)
+      // The previous load leaves Settings open. Only click the trigger when
+      // the panel is actually closed, otherwise the click closes it and the
+      // toggle query below finds nothing (the old probe's false failure).
+      const settingsWasOpen = await cdp.eval("!!document.querySelector('[role=dialog]')")
+      if (!settingsWasOpen) {
+        await cdp.eval("document.querySelector('.settings-trigger')?.click()")
+        await sleep(250)
+      }
+      const toggleCount = await cdp.eval("document.querySelectorAll('.toggle-input').length")
+      if (toggleCount > proIdx) {
+        await cdp.eval(`document.querySelectorAll('.toggle-input')[${proIdx}].click()`, false)
+        await sleep(200)
+        const onPickerPrompted = await cdp.eval("!!document.querySelector('.stream-selector-overlay')")
+        const on = await resolvePickerToTruehd(cdp)
+        record('E01-c', 'toggle ON decodes professional again', on?.state?.info?.Metadata === 'DAMF (TrueHD Decoded)',
+          `settingsWasOpen=${settingsWasOpen} pickerPrompted=${onPickerPrompted} metadata="${on?.state?.info?.Metadata}"`)
+      } else {
+        record('E01-c', 'toggle ON decodes professional again', false,
+          `settingsWasOpen=${settingsWasOpen} toggleCount=${toggleCount} proIdx=${proIdx} (panel/toggle missing)`)
+      }
       await cdp.screenshot(join(OUT, 'shots', 'e01-4-after-on-picked.png'))
     }
   } catch (e) {
