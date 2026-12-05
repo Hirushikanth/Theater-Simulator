@@ -446,6 +446,11 @@ if (!ONLY || ONLY.includes('b04')) {
     await waitFor(cdp, x => x.info?.Codec && !x.loading, 45000)
     // pick tallest layouts and resize viewport via CDP emulation
     let allOk = true, notes = []
+    const settingsOpen = await cdp.eval("!!document.querySelector('.settings-select')")
+    if (!settingsOpen) {
+      await cdp.eval("document.querySelector('.settings-trigger')?.click()")
+      await sleep(300)
+    }
     for (const layoutLabel of ['7.1.6', '9.1.6', '9.2.6', '7.2.6', '7.1.4']) {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 700, deviceScaleFactor: 2, mobile: false })
       await sleep(250)
