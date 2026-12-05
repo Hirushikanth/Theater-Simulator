@@ -27,6 +27,7 @@ export class AudioEngine {
     this.onTimeUpdate = null
     this.onEnded = null
     this._rafId = null
+    this._pendingLoadReject = null
 
     // Pre-allocated buffer to avoid GC churn at 60fps
     this.sharedBuffer = new Float32Array(2048)
@@ -54,54 +55,106 @@ export class AudioEngine {
    */
   async loadAudio(url, knownChannelCount, knownDuration, knownLayout = '') {
     await this.init()
-    this.cleanupGraph()
+
+    // Order matters: stop() must run while audioEl still exists, then
+    // cleanupGraph() releases the element before a new one replaces it.
     this.stop()
+    this.cleanupGraph()
 
     this.channelCount = knownChannelCount || 8
     this.channelLayout = knownLayout || ''
     this.duration = knownDuration || 0
 
+    // Capture the element for THIS load. Handlers only ever touch `el`, never
+    // the mutable this.audioEl, so a late canplay from a superseded load can
+    // neither build a graph on the wrong element nor resolve the wrong caller.
+    const el = new Audio()
+    this.audioEl = el
+    el.crossOrigin = 'anonymous'
+    el.preload = 'auto'
+
     return new Promise((resolve, reject) => {
-      // Create hidden audio element for streaming from disk
-      this.audioEl = new Audio()
-      this.audioEl.crossOrigin = 'anonymous'
-      
-      this.audioEl.preload = "auto"
-      
-      this.audioEl.addEventListener('canplay', () => {
-        // Native element sometimes provides higher precision duration once loaded
-        if (this.audioEl.duration && isFinite(this.audioEl.duration)) {
-          this.duration = this.audioEl.duration
+      let settled = false
+
+      const onCanPlay = () => {
+        if (this.audioEl !== el) {
+          settle(reject, new Error('Audio load superseded by a newer request'))
+          return
         }
-        this.setupGraph()
-        resolve({
-          duration: this.duration,
-          channelCount: this.channelCount,
-          sampleRate: this.ctx.sampleRate
-        })
-      }, { once: true })
+        try {
+          // Native element sometimes provides higher precision duration once loaded
+          if (el.duration && isFinite(el.duration)) {
+            this.duration = el.duration
+          }
+          this.setupGraph(el)
+          // Keep error/ended listeners alive for the lifetime of this element
+          // so a mid-playback stream failure still stops the UI.
+          settle(resolve, {
+            duration: this.duration,
+            channelCount: this.channelCount,
+            sampleRate: this.ctx.sampleRate
+          }, { keepEnded: true, keepError: true })
+        } catch (err) {
+          // setupGraph failures must settle the promise, otherwise App.jsx
+          // stays in "Decoding..." forever.
+          settle(reject, err)
+        }
+      }
 
-      this.audioEl.addEventListener('error', (e) => {
-        console.error('Audio element error:', this.audioEl.error)
-        reject(new Error("Failed to stream audio file via custom protocol."))
-      })
+      const onError = () => {
+        if (!settled) {
+          console.error('Audio element error:', el.error)
+          settle(reject, new Error('Failed to stream audio file via custom protocol.'))
+          return
+        }
+        // Failure after the load resolved (stream mid-playback): ignore stale
+        // elements, otherwise stop the UI instead of leaving it "playing".
+        if (this.audioEl !== el) return
+        console.error('Audio element error during playback:', el.error)
+        this.isPlaying = false
+        this.stopTimeUpdateLoop()
+        if (this.onEnded) this.onEnded()
+      }
 
-      this.audioEl.addEventListener('ended', () => {
+      const onEnded = () => {
+        if (this.audioEl !== el) return
         this.isPlaying = false
         if (this.onEnded) this.onEnded()
-      })
+      }
+
+      const onSupersede = (err) => settle(reject, err)
+
+      const settle = (fn, value, { keepEnded = false, keepError = false } = {}) => {
+        if (settled) return
+        settled = true
+        el.removeEventListener('canplay', onCanPlay)
+        if (!keepError) el.removeEventListener('error', onError)
+        if (!keepEnded) el.removeEventListener('ended', onEnded)
+        if (this._pendingLoadReject === onSupersede) {
+          this._pendingLoadReject = null
+        }
+        fn(value)
+      }
+
+      this._pendingLoadReject = onSupersede
+
+      el.addEventListener('canplay', onCanPlay)
+      el.addEventListener('error', onError)
+      el.addEventListener('ended', onEnded)
 
       // Start streaming
-      this.audioEl.src = url
+      el.src = url
     })
   }
 
   /**
    * Set up the Web Audio graph with per-channel analysis
    */
-  setupGraph() {
-    // MediaElementSource can only be created once per element
-    this.source = this.ctx.createMediaElementSource(this.audioEl)
+  setupGraph(audioEl = this.audioEl) {
+    // MediaElementSource can only be created once per element. Bind to the
+    // element that actually fired canplay so a stale load cannot graph the
+    // element belonging to a newer load.
+    this.source = this.ctx.createMediaElementSource(audioEl)
     
     // CRITICAL: Force the source node to preserve all discrete channels.
     // Prevents the browser from downmixing the stream.
@@ -260,12 +313,23 @@ export class AudioEngine {
    * Start playback
    */
   play() {
-    if (!this.audioEl || !this.ctx) return
+    if (!this.audioEl || !this.ctx) return Promise.resolve()
     if (this.ctx.state === 'suspended') this.ctx.resume()
 
-    this.audioEl.play()
     this.isPlaying = true
     this.startTimeUpdateLoop()
+
+    // Return the play promise so callers can roll the UI back to IDLE when
+    // playback is blocked (autoplay policy, decode failure, etc.).
+    const playback = this.audioEl.play()
+    if (playback && typeof playback.catch === 'function') {
+      return playback.catch((err) => {
+        this.isPlaying = false
+        this.stopTimeUpdateLoop()
+        throw err
+      })
+    }
+    return Promise.resolve()
   }
 
   /**
@@ -370,6 +434,14 @@ export class AudioEngine {
   }
 
   cleanupGraph() {
+    // A load still waiting for canplay can never settle once its element is
+    // detached. Reject it so callers don't hang (e.g. on a failed switch).
+    if (this._pendingLoadReject) {
+      const rejectPending = this._pendingLoadReject
+      this._pendingLoadReject = null
+      rejectPending(new Error('Audio load superseded by a newer request'))
+    }
+
     if (this.source) {
       try { this.source.disconnect() } catch {}
       this.source = null
@@ -404,6 +476,11 @@ export class AudioEngine {
   }
 
   destroy() {
+    if (this._pendingLoadReject) {
+      const rejectPending = this._pendingLoadReject
+      this._pendingLoadReject = null
+      rejectPending(new Error('Audio engine destroyed'))
+    }
     this.stop()
     this.cleanupGraph()
     if (this.ctx) {
